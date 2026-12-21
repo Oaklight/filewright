@@ -56,12 +56,18 @@ class FileReader:
         offset: int = 1,
         limit: int | None = None,
     ) -> str:
-        """Read a text file with line numbers.
+        """Read a text file with line numbers; use for viewing and paging.
+
+        Returns at most 2000 lines per call; the header says how to continue.
+        Files over 10 MB are refused unless ``offset`` or ``limit`` is given,
+        in which case only the requested window is returned. Not for PDFs,
+        notebooks or images (use ``read_pdf``/``read_notebook``/``read_image``),
+        and the output has no digest: use ``FileOps.read`` before editing.
 
         Args:
             path: Path to file.
             offset: Starting line number (1-indexed). Defaults to 1.
-            limit: Maximum number of lines to read. Defaults to 2000.
+            limit: Maximum number of lines to read (>= 1). Defaults to 2000.
 
         Returns:
             File content with line numbers in ``"N | content"`` format.
@@ -71,7 +77,7 @@ class FileReader:
         Raises:
             FileNotFoundError: If the file does not exist.
             IsADirectoryError: If the path is a directory.
-            ValueError: If offset is less than 1.
+            ValueError: If offset or limit is less than 1.
         """
         if FileOps._is_blocked_device(path):
             raise ValueError(
@@ -91,24 +97,28 @@ class FileReader:
         if offset < 1:
             raise ValueError("offset must be >= 1")
 
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
         effective_limit = limit if limit is not None else _MAX_LINES_DEFAULT
 
-        # Size guard
+        # Size guard: a whole-file read of a huge file is refused, but an
+        # explicit offset/limit window is streamed so large files stay readable.
         file_size = p.stat().st_size
-        if file_size > _MAX_FILE_SIZE_BYTES:
+        if file_size > _MAX_FILE_SIZE_BYTES and offset == 1 and limit is None:
             return (
                 f"[File too large: {file_size:,} bytes "
                 f"(limit {_MAX_FILE_SIZE_BYTES:,}). "
-                f"Use offset/limit to read in segments.]"
+                f"Pass offset and limit to read a segment, e.g. offset=1, limit=500.]"
             )
 
-        text = p.read_text(encoding="utf-8", errors="replace")
-        all_lines = text.splitlines()
-        total_lines = len(all_lines)
-
         start = offset - 1  # convert to 0-indexed
-        end = min(start + effective_limit, total_lines)
-        selected = all_lines[start:end]
+        selected: list[str] = []
+        total_lines = 0
+        with open(p, encoding="utf-8", errors="replace", newline=None) as f:
+            for total_lines, line in enumerate(f, 1):
+                if start < total_lines <= start + effective_limit:
+                    selected.append(line.rstrip("\n"))
+        end = start + len(selected)
 
         # Build line-numbered output
         width = len(str(end))
@@ -117,7 +127,7 @@ class FileReader:
         ]
 
         # Metadata header
-        range_str = f"{offset}-{start + len(selected)}"
+        range_str = f"{offset}-{end}" if selected else "none"
         header = f"[{path}] lines {range_str} of {total_lines}"
         if end < total_lines:
             header += f" (use offset={end + 1} to read more)"
@@ -171,7 +181,7 @@ class FileReader:
         except ImportError:
             raise ImportError(
                 "PDF reading requires 'pypdf' or 'pdfplumber'. "
-                "Install with: pip install toolregistry-hub[reader]"
+                "Install with: pip install filewright[reader]"
             ) from None
 
     @staticmethod

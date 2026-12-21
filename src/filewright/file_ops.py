@@ -434,7 +434,7 @@ class FileOps:
 
     @staticmethod
     @tool_metadata(
-        tags={ToolTag.DESTRUCTIVE, ToolTag.FILE_SYSTEM},
+        tags={ToolTag.READ_ONLY, ToolTag.FILE_SYSTEM},
         read_only_hint=True,
         destructive_hint=False,
         idempotent_hint=True,
@@ -459,7 +459,10 @@ class FileOps:
         offset: int | None = None,
         limit: int | None = None,
     ) -> ReadResult:
-        """Read text file content and return a digest for safe edits/writes.
+        """Read a text file and return its digest for safe edits/writes.
+
+        Use this before ``edit``/``write``; for plain viewing prefer
+        ``FileReader.read`` (line numbers, paging).
 
         Symlinks are allowed for reading. Writes through symlinks are rejected,
         so callers should pass ``real_path`` to ``edit`` or ``write`` when
@@ -470,10 +473,10 @@ class FileOps:
             digest_only: If True, return only metadata (digest, is_symlink,
                 real_path) without file content. Useful when the caller only
                 needs the digest for a subsequent edit or write.
-            offset: 1-indexed start line for in-range reads (agent-friendly pagination).
-                When set, ``content`` contains only the requested slice; ``digest``
-                and ``real_path`` still reflect the full file.
-            limit: Max lines to return when ``offset`` is set.
+            offset: 1-indexed start line. ``content`` then contains only the
+                requested slice; ``digest`` and ``real_path`` still reflect the
+                full file.
+            limit: Max lines to return, counted from ``offset`` (or line 1).
 
         Returns:
             Dict with ``digest``, ``is_symlink``, ``real_path``, and
@@ -509,11 +512,13 @@ class FileOps:
         else:
             text, _encoding, _bom = FileOps._decode(raw)
         # In-range slicing (agent-friendly): offset/limit operate on lines.
-        if offset is not None:
-            if offset < 1:
+        if offset is not None or limit is not None:
+            if offset is not None and offset < 1:
                 raise ValueError("offset must be >= 1")
+            if limit is not None and limit < 1:
+                raise ValueError("limit must be >= 1")
             all_lines = text.splitlines()
-            start = offset - 1
+            start = (offset or 1) - 1
             if limit is not None:
                 end = min(start + limit, len(all_lines))
             else:
@@ -778,7 +783,12 @@ class FileOps:
         title="Apply Patch",
     )
     def apply_patch(edits: list[dict[str, Any]]) -> ApplyPatchResult:
-        """Apply multiple file edits atomically per file.
+        """Apply several file edits in one call; NOT all-or-nothing.
+
+        Each edit is applied independently (each file write is atomic), in
+        order. A failing edit is reported in ``results`` with status
+        ``error`` and does not roll back or stop the others, so always
+        check every entry in ``results``.
 
         Args:
             edits: List of edit dicts, each with:
@@ -1043,7 +1053,11 @@ class FileOps:
     @staticmethod
     @tool_metadata(tags={ToolTag.FILE_SYSTEM, ToolTag.READ_ONLY}, defer=True)  # type: ignore[misc]
     def stat(path: str, **kwargs: Any) -> dict[str, Any]:
-        """Return size/mtime/sha256 for *path*.
+        """Return size, mtime, sha256 and is_file/is_dir for *path*.
+
+        Use before ``read_chunk``/``write_chunk`` transfers to learn the size
+        and verify integrity. Hashes the whole file; for text editing use
+        ``read`` instead.
 
         Args:
             path: File path.
@@ -1065,7 +1079,11 @@ class FileOps:
     def read_chunk(
         path: str, offset: int, length: int, **kwargs: Any
     ) -> dict[str, Any]:
-        """Read *length* bytes from *path* at *offset*; return base64 + sha256.
+        """Read up to *length* raw bytes at *offset*; return base64 + sha256.
+
+        For binary or large-file transfer; length is clamped at EOF, so
+        compare the returned ``length`` to detect the end. For text use
+        ``read``.
 
         Args:
             path: File path.
@@ -1102,7 +1120,10 @@ class FileOps:
     ) -> dict[str, Any]:
         """Write base64-decoded bytes at *offset* in *path*.
 
-        Creates the file if missing. Validates per-chunk sha256 when provided.
+        Creates the file (and parent directories) if missing; a missing file
+        with ``offset`` > 0 is zero-padded. Overwrites bytes in place and
+        does not truncate. Validates per-chunk sha256 when provided. For text
+        edits use ``edit``/``write``.
 
         Args:
             path: File path.
@@ -1158,7 +1179,7 @@ class FileOps:
     def copy(
         src: str, dst: str, overwrite: bool = False, **kwargs: Any
     ) -> dict[str, Any]:
-        """Copy file *src* to *dst*.
+        """Copy file *src* to *dst* (files only; directories are not supported).
 
         Args:
             src: Source path.
@@ -1181,6 +1202,8 @@ class FileOps:
         s, d = Path(src), Path(dst)
         if not s.exists():
             raise FileNotFoundError(str(s))
+        if s.is_dir():
+            raise IsADirectoryError(f"copy supports files only: {s}")
         if d.exists() and not overwrite:
             raise FileExistsError(f"destination exists: {d} (pass overwrite=True)")
         if d.parent and str(d.parent) != ".":
@@ -1198,7 +1221,9 @@ class FileOps:
     def move(
         src: str, dst: str, overwrite: bool = False, **kwargs: Any
     ) -> dict[str, Any]:
-        """Move *src* to *dst*.
+        """Move or rename *src* to *dst* (file or directory).
+
+        With ``overwrite`` the existing *dst* is removed first.
 
         Args:
             src: Source path.
@@ -1223,6 +1248,8 @@ class FileOps:
             raise FileNotFoundError(str(s))
         if d.exists() and not overwrite:
             raise FileExistsError(f"destination exists: {d} (pass overwrite=True)")
+        if d.exists() and os.path.samefile(s, d):
+            raise ValueError(f"source and destination are the same file: {s}")
         if d.parent and str(d.parent) != ".":
             d.parent.mkdir(parents=True, exist_ok=True)
         if d.exists() and overwrite:
@@ -1238,11 +1265,11 @@ class FileOps:
     @staticmethod
     @tool_metadata(tags={ToolTag.FILE_SYSTEM, ToolTag.DESTRUCTIVE}, defer=True)  # type: ignore[misc]
     def delete(path: str, recursive: bool = False, **kwargs: Any) -> dict[str, Any]:
-        """Delete *path* (file or directory).
+        """Permanently delete *path* (file or directory); no trash, not undoable.
 
         Args:
             path: Path to delete.
-            recursive: Allow deleting non-empty directories.
+            recursive: Required to delete a non-empty directory.
         """
         enforcePolicy(path, operation="delete")
         FileOps._check_chunked_kwargs(
