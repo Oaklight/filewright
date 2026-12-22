@@ -66,7 +66,12 @@ from ._io import (
     truncate_line_bytes,
     write_all,
 )
-from ._locking import LockError, canonical_key, path_lock, path_locks  # noqa: F401 - legacy re-exports
+from ._locking import (  # noqa: F401 - legacy re-exports
+    LockError,
+    canonical_key,
+    path_lock,
+    path_locks,
+)
 
 # Legacy names retained for importers of the previous lock implementation.
 __all_locking__ = (path_lock, path_locks)
