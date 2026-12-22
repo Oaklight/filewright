@@ -1,4 +1,9 @@
-"""File-format handler registry — FileOps dispatches by extension here."""
+"""File-format handler delegates (kept for import compatibility).
 
-from filewright._handlers.binary import BinaryHandler  # noqa: F401
-from filewright._handlers.text import TextHandler  # noqa: F401
+The real owners are ``FileReader`` (reads), ``FileOps`` (mutations) and
+the shared ``_io`` primitives; these modules only re-export them.
+"""
+
+from filewright._handlers import binary, text  # noqa: F401
+
+__all__ = ["binary", "text"]

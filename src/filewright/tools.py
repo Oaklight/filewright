@@ -1,98 +1,22 @@
 """The compact, agent-facing Filewright API.
 
-Register only Filewright with ToolRegistry. The original Python classes remain
-available for existing library callers, not as additional agent tools.
+Thin six-tool facade: argument adaptation, descriptions, and result
+shaping only.  All IO lives in the module owners — ``FileReader`` (reads
+and format dispatch), ``FileOps`` (mutations), ``FileSearch`` (discovery),
+``PathInfo`` (metadata) — backed by ``_io``/``_locking``.  Register only
+``Filewright`` with ToolRegistry; the legacy classes stay importable.
 """
 
-import hashlib
-import io
+from __future__ import annotations
+
 import os
-import stat
-from pathlib import Path
 from typing import Any, Literal
 
 from ._metadata import ToolTag, tool_metadata
 from .file_ops import FileOps as _FileOps
-from .file_reader import _SUPPORTED_IMAGE_EXTENSIONS
 from .file_reader import FileReader as _FileReader
 from .file_search import FileSearch as _FileSearch
 from .path_info import PathInfo as _PathInfo
-
-
-class _HashingReader(io.RawIOBase):
-    """Hash exactly the bytes consumed by the text decoder, including the BOM."""
-
-    def __init__(self, raw: io.FileIO) -> None:
-        self._raw = raw
-        self.hash = hashlib.sha256()
-
-    def readable(self) -> bool:
-        return True
-
-    def readinto(self, buffer) -> int:
-        count = self._raw.readinto(buffer)
-        if count is None:
-            raise OSError("File read did not complete")
-        self.hash.update(memoryview(buffer)[:count])
-        return count
-
-
-def _check_readable_file(path: str) -> None:
-    if _FileOps._is_blocked_device(path) or _FileOps._is_blocked_device(
-        os.path.realpath(path)
-    ):
-        raise ValueError(f"Refusing to read blocked device: {path}")
-    if not stat.S_ISREG(os.stat(path).st_mode):
-        raise ValueError(f"Expected a regular file: {path}")
-
-
-def _read_text(path: str, offset: int, limit: int, line_numbers: bool) -> dict:
-    # Stream the whole file once for its digest; retain only the selected lines.
-    # The digest and displayed content therefore describe the same byte stream.
-    selected: list[str] = []
-    total = 0
-    with io.FileIO(path, "rb") as raw:
-        hashing = _HashingReader(raw)
-        with io.BufferedReader(hashing) as buffered:
-            encoding, bom = _FileOps._detect_encoding(buffered.peek(4))
-            if bom:
-                buffered.read(len(bom))
-            with io.TextIOWrapper(buffered, encoding=encoding, newline="") as reader:
-                for total, line in enumerate(reader, 1):
-                    if offset <= total < offset + limit:
-                        selected.append(line)
-        digest = hashing.hash.hexdigest()
-
-    if line_numbers:
-        content = "\n".join(
-            f"{n} | {line.rstrip(_LINE_ENDINGS)}"
-            for n, line in enumerate(selected, offset)
-        )
-    else:
-        content = "".join(selected)
-    # byte-bounded result: truncate content if huge lines would blow budget
-    from filewright.file_ops import FileOps as _FO
-
-    content = _FO._cap_bytes(content)
-    selected = (
-        [_FO._truncate_line_bytes(s) for s in selected]
-        if len(content) > _FO.MAX_RESULT_BYTES
-        else selected
-    )
-    return {
-        "digest": digest,
-        "is_symlink": os.path.islink(path),
-        "real_path": os.path.realpath(path),
-        "offset": offset,
-        "total_lines": total,
-        "next_offset": offset + len(selected)
-        if offset + len(selected) <= total
-        else None,
-        "content": content,
-    }
-
-
-_LINE_ENDINGS = "\r\n"
 
 
 class Filewright:
@@ -130,60 +54,15 @@ class Filewright:
             line_numbers: Prefix text lines with their numbers (viewing only).
             max_size: Optional image base64 size budget in bytes.
         """
-        _check_readable_file(path)
-        if format not in {"auto", "text", "pdf", "notebook", "image", "bytes"}:
-            raise ValueError(f"Unknown read format: {format}")
-        if digest_only:
-            return {
-                "digest": _FileOps._digest_file(path),
-                "is_symlink": os.path.islink(path),
-                "real_path": os.path.realpath(path),
-            }
-        if format == "auto":
-            ext = Path(path).suffix.lower()
-            if ext == ".pdf":
-                format = "pdf"
-            elif ext == ".ipynb":
-                format = "notebook"
-            elif ext in _SUPPORTED_IMAGE_EXTENSIONS:
-                format = "image"
-            elif _FileOps._is_binary_path(path):
-                format = "bytes"
-            else:
-                format = "text"
-        if limit is not None and limit < 1:
-            raise ValueError("limit must be >= 1")
-        if max_size is not None and (format != "image" or max_size < 1):
-            raise ValueError("max_size must be positive and is only for images")
-        if line_numbers and format != "text":
-            raise ValueError("line_numbers is only for text")
-        if format == "bytes":
-            return _FileOps.read_chunk(
-                path, offset if offset is not None else 0, limit or 8192
-            )
-        if format in {"image", "notebook"}:
-            if offset is not None or limit is not None:
-                raise ValueError("Use format=text or bytes to page raw file content")
-            if format == "image":
-                return (
-                    _FileReader.read_image(path)
-                    if max_size is None
-                    else _FileReader.read_image(path, max_size)
-                )
-            return _FileReader.read_notebook(path)
-        start = offset if offset is not None else 1
-        if start < 1:
-            raise ValueError("offset must be >= 1 for text and PDF")
-        if format == "pdf":
-            return _FileReader.read_pdf(
-                path, f"{start}-{start + min(limit or 20, 20) - 1}"
-            )
-        try:
-            return _read_text(path, start, limit or 2000, line_numbers)
-        except UnicodeDecodeError as exc:
-            raise ValueError(
-                "File is not supported text; use format='bytes' to read raw data"
-            ) from exc
+        return _FileReader.read_dispatch(
+            path,
+            offset=offset,
+            limit=limit,
+            format=format,
+            digest_only=digest_only,
+            line_numbers=line_numbers,
+            max_size=max_size,
+        )
 
     @staticmethod
     @tool_metadata(
@@ -277,7 +156,6 @@ class Filewright:
     @tool_metadata(
         tags={ToolTag.FILE_SYSTEM, ToolTag.READ_ONLY},
         read_only_hint=True,
-        destructive_hint=False,
         idempotent_hint=True,
         open_world_hint=False,
     )
@@ -325,7 +203,6 @@ class Filewright:
     @tool_metadata(
         tags={ToolTag.FILE_SYSTEM, ToolTag.READ_ONLY},
         read_only_hint=True,
-        destructive_hint=False,
         idempotent_hint=True,
         open_world_hint=False,
     )
@@ -338,8 +215,7 @@ class Filewright:
         """
         result: dict = dict(_PathInfo.info(path))
         if checksum and result.get("exists") and os.path.isfile(path):
-            _check_readable_file(path)
-            result.update(_FileOps.stat(path))
+            result.update(_PathInfo.checksum(path))
         return result
 
     @staticmethod

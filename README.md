@@ -102,7 +102,7 @@ are replaced by `filewright-read`, `filewright-write`, `filewright-edit`,
 
 ## Features
 
-- Cross-platform atomic write (randomised `mkstemp` in target dir, permission preservation, `os.replace` + fallback)
+- Cross-platform atomic write (randomised `mkstemp` in target dir, permission preservation, `os.replace`, no non-atomic fallback)
 - Encoding/BOM/line-ending preservation (utf-8/utf-16 detection, CRLF handling, empty-file utf-8 fallback)
 - Symlink & blocked-device hardening (`BLOCKED_DEVICE_PATHS`, parent-symlink walk)
 - In-range reads (`offset`/`limit`) + binary-extension allowlist

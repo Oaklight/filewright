@@ -1,13 +1,17 @@
 """Unified file/directory metadata query.
 
-Provides a single-call interface to retrieve path metadata (existence, type,
-size, modification time, permissions).
+Owns path metadata: existence, type, size, modification time, permissions,
+and the optional whole-file checksum.  Checksums delegate to the shared
+streaming hasher in ``_io`` (no whole-file reads).
 """
 
+import os
 import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypedDict
+
+from filewright._io import digest_file
 
 try:
     from toolregistry import (
@@ -120,3 +124,16 @@ class PathInfo:
             last_modified=last_modified,
             permissions=permissions,
         )
+
+    @staticmethod
+    def checksum(path: str) -> dict:
+        """Streaming SHA-256 for a regular file (used by the facade's info)."""
+        st = os.stat(path)
+        return {
+            "path": str(Path(path)),
+            "size": st.st_size,
+            "mtime": st.st_mtime,
+            "sha256": digest_file(path),
+            "is_file": stat.S_ISREG(st.st_mode),
+            "is_dir": stat.S_ISDIR(st.st_mode),
+        }
