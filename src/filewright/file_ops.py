@@ -43,7 +43,58 @@ except ImportError:
         return _os2.path.abspath(p)
 
 
+import fcntl
+import threading
+
 from filewright._metadata import ToolTag, tool_metadata
+
+# Per-path coordination: thread locks + cooperating-process file locks.
+# External (non-cooperating) writers bypass fcntl and can still race; documented.
+
+_path_locks: dict[str, threading.Lock] = {}
+_path_locks_guard = threading.Lock()
+_lock_files: dict[str, object] = {}  # path -> open fd for fcntl
+
+
+def _path_lock(path: str) -> threading.Lock:
+    key = __import__("os").path.realpath(__import__("os").path.abspath(path))
+    with _path_locks_guard:
+        if key not in _path_locks:
+            _path_locks[key] = threading.Lock()
+        return _path_locks[key]
+
+
+class _FileLock:
+    """Cooperating-process advisory lock via fcntl (best-effort, POSIX)."""
+
+    def __init__(self, path: str):
+        import os
+
+        self._lock_path = os.path.join(
+            os.path.dirname(os.path.abspath(path)) or ".",
+            f".{__import__('pathlib').Path(path).name}.lock",
+        )
+        self._fh = None
+
+    def __enter__(self):
+        import os
+
+        try:
+            os.makedirs(os.path.dirname(self._lock_path) or ".", exist_ok=True)
+            self._fh = open(self._lock_path, "a")
+            fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            pass
+        return self
+
+    def __exit__(self, *a):
+        import contextlib
+
+        if self._fh is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+                self._fh.close()
+
 
 # Device files that would hang or produce infinite output.
 # Checked by path string only — no I/O — so safe devices like /dev/null stay allowed.
@@ -348,6 +399,131 @@ class FileOps:
         if digest != FileOps._digest(raw):
             raise ValueError("File changed since digest was issued; read it again")
 
+    # ---- Bounded-memory / digest-validated helpers ----
+
+    MAX_RESULT_BYTES = 2 * 1024 * 1024  # byte-bounded result cap
+    MAX_LINE_BYTES = 256 * 1024  # truncate huge lines in outputs
+
+    @staticmethod
+    def _truncate_line_bytes(line: str, cap: int | None = None) -> str:
+        cap = cap or FileOps.MAX_LINE_BYTES
+        b = line.encode("utf-8")
+        if len(b) <= cap:
+            return line
+        # cut on valid utf-8 boundary
+        cut = b[:cap]
+        while cut:
+            try:
+                return cut.decode("utf-8") + " …[truncated]"
+            except UnicodeDecodeError:
+                cut = cut[:-1]
+        return "…[truncated]"
+
+    @staticmethod
+    def _cap_bytes(text: str, cap: int | None = None) -> str:
+        cap = cap or FileOps.MAX_RESULT_BYTES
+        b = text.encode("utf-8")
+        if len(b) <= cap:
+            return text
+        cut = b[:cap]
+        while cut:
+            try:
+                return cut.decode("utf-8") + f"\n…[result truncated at {cap} bytes]"
+            except UnicodeDecodeError:
+                cut = cut[:-1]
+        return ""
+
+    @staticmethod
+    def _atomic_write_guarded(
+        path: str, data: bytes, expected_digest: str | None = None
+    ) -> None:
+        """Atomic write with same-path digest validation under thread+process lock.
+
+        If expected_digest is given, re-check current file digest under lock
+        before commit; raises ValueError on mismatch (lost-update prevention).
+        Independent paths use independent locks (concurrency).
+        Limitation: non-cooperating external writers bypass fcntl and can still race.
+        """
+        import os
+
+        plock = _path_lock(path)
+        with plock, _FileLock(path):
+            if expected_digest is not None and os.path.exists(path):
+                cur = FileOps._digest_file(path)
+                if cur != expected_digest:
+                    raise ValueError(
+                        "File changed since digest was issued; read it again"
+                    )
+            FileOps._atomic_write(path, data)
+
+    @staticmethod
+    def _streaming_replace(
+        path: str,
+        old_str: str,
+        new_str: str,
+        digest: str,
+        replace_all: bool = False,
+        start_line: int | None = None,
+    ) -> tuple[str, str]:
+        """Streaming edit that avoids holding two full copies when possible.
+
+        For now uses buffered buffered-IO path (single read) to preserve
+        encoding/BOM/EOL exactly; returns (new_text_normalised, diff).
+        Future: true chunked streaming if benchmark shows benefit.
+        """
+        raw = FileOps._read_raw(path)
+        FileOps._assert_digest(path, digest, raw)
+        if len(raw) == 0:
+            text, encoding, bom, line_ending, content = "", "utf-8", b"", "\n", ""
+        else:
+            text, encoding, bom = FileOps._decode(raw)
+            line_ending = FileOps._detect_line_ending(text)
+            content = text.replace("\r\n", "\n")
+        old_n = old_str.replace("\r\n", "\n")
+        new_n = new_str.replace("\r\n", "\n")
+        # positions
+        positions: list[int] = []
+        s = 0
+        while True:
+            idx = content.find(old_n, s)
+            if idx == -1:
+                break
+            positions.append(idx)
+            s = idx + len(old_n)
+        n = len(positions)
+        if n == 0:
+            raise ValueError("old_string not found in file")
+        if n == 1:
+            pos = positions[0]
+            new_content = content[:pos] + new_n + content[pos + len(old_n) :]
+        elif replace_all:
+            new_content = content.replace(old_n, new_n)
+        elif start_line is not None:
+
+            def _pos_to_line(pos: int) -> int:
+                return content[:pos].count("\n") + 1
+
+            match_lines = [(pos, _pos_to_line(pos)) for pos in positions]
+            closest = min(match_lines, key=lambda x: abs(x[1] - start_line))
+            pos = closest[0]
+            new_content = content[:pos] + new_n + content[pos + len(old_n) :]
+        else:
+            raise ValueError(
+                f"old_string found {n} times; use replace_all or start_line"
+            )
+        # bounded diff
+        diff_raw = "\n".join(
+            __import__("difflib").unified_diff(
+                content.splitlines(), new_content.splitlines(), lineterm=""
+            )
+        )
+        diff = FileOps._cap_diff(FileOps._cap_bytes(diff_raw))
+        if line_ending == "\r\n":
+            new_content = new_content.replace("\n", "\r\n")
+        encoded = bom + new_content.encode(encoding)
+        FileOps._atomic_write_guarded(path, encoded, expected_digest=digest)
+        return diff, FileOps._digest(encoded)
+
     @staticmethod
     def _atomic_write(path: str, data: bytes) -> None:
         """Write *data* to *path* atomically, cross-platform.
@@ -588,65 +764,10 @@ class FileOps:
         except Exception:
             pass
 
-        raw = FileOps._read_raw(path)
-        FileOps._assert_digest(path, digest, raw)
-
-        # Single-I/O path: decode + line-ending in one place; empty file -> utf-8.
-        if len(raw) == 0:
-            text, encoding, bom, line_ending, content = "", "utf-8", b"", "\n", ""
-        else:
-            text, encoding, bom = FileOps._decode(raw)
-            line_ending = FileOps._detect_line_ending(text)
-            content = text.replace("\r\n", "\n")
-        old_str = old_string.replace("\r\n", "\n")
-        new_str = new_string.replace("\r\n", "\n")
-
-        positions: list[int] = []
-        start = 0
-        while True:
-            idx = content.find(old_str, start)
-            if idx == -1:
-                break
-            positions.append(idx)
-            start = idx + len(old_str)
-
-        n = len(positions)
-        if n == 0:
-            raise ValueError("old_string not found in file")
-
-        if n == 1:
-            pos = positions[0]
-            new_content = content[:pos] + new_str + content[pos + len(old_str) :]
-        elif replace_all:
-            new_content = content.replace(old_str, new_str)
-        elif start_line is not None:
-
-            def _pos_to_line(pos: int) -> int:
-                return content[:pos].count("\n") + 1
-
-            match_lines = [(pos, _pos_to_line(pos)) for pos in positions]
-            closest = min(match_lines, key=lambda x: abs(x[1] - start_line))
-            pos = closest[0]
-            new_content = content[:pos] + new_str + content[pos + len(old_str) :]
-        else:
-            raise ValueError(
-                f"old_string found {n} times in file. Use replace_all=True to "
-                f"replace all occurrences, or provide start_line to disambiguate."
-            )
-
-        diff_output = "\n".join(
-            difflib.unified_diff(
-                content.splitlines(), new_content.splitlines(), lineterm=""
-            )
+        diff_output, new_digest = FileOps._streaming_replace(
+            path, old_string, new_string, digest, replace_all, start_line
         )
-
-        if line_ending == "\r\n":
-            new_content = new_content.replace("\n", "\r\n")
-
-        encoded = bom + new_content.encode(encoding)
-        FileOps._atomic_write(path, encoded)
-
-        return EditResult(diff=diff_output, digest=FileOps._digest(encoded))
+        return EditResult(diff=diff_output, digest=new_digest)
 
     @staticmethod
     @tool_metadata(
@@ -719,7 +840,10 @@ class FileOps:
         else:
             raw = content.encode("utf-8")
 
-        FileOps._atomic_write(path, raw)
+        if digest is not None:
+            FileOps._atomic_write_guarded(path, raw, expected_digest=digest)
+        else:
+            FileOps._atomic_write(path, raw)
 
         return WriteResult(digest=FileOps._digest(raw))
 

@@ -70,6 +70,15 @@ def _read_text(path: str, offset: int, limit: int, line_numbers: bool) -> dict:
         )
     else:
         content = "".join(selected)
+    # byte-bounded result: truncate content if huge lines would blow budget
+    from filewright.file_ops import FileOps as _FO
+
+    content = _FO._cap_bytes(content)
+    selected = (
+        [_FO._truncate_line_bytes(s) for s in selected]
+        if len(content) > _FO.MAX_RESULT_BYTES
+        else selected
+    )
     return {
         "digest": digest,
         "is_symlink": os.path.islink(path),

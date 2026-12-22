@@ -216,22 +216,39 @@ class FileSearch:
             results: Accumulator list to append matches to.
             max_results: Stop after this many total results.
         """
+        # Incremental, bounded-memory: stream lines with buffering; truncate huge lines
         try:
-            text = filepath.read_text(errors="replace")
+            from filewright.file_ops import FileOps as _FO2
+
+            cap = _FO2.MAX_LINE_BYTES
+        except Exception:
+            cap = 256 * 1024
+        try:
+            with open(
+                filepath, encoding="utf-8", errors="replace", buffering=8192
+            ) as fh:
+                for line_num, line in enumerate(fh, start=1):
+                    if len(results) >= max_results:
+                        return
+                    # byte-bounded: truncate line for matching/display if huge
+                    if len(line.encode("utf-8", errors="replace")) > cap:
+                        b = line.encode("utf-8", errors="replace")[:cap]
+                        while b:
+                            try:
+                                line = b.decode("utf-8") + " …[truncated]"
+                                break
+                            except UnicodeDecodeError:
+                                b = b[:-1]
+                    if regex.search(line):
+                        results.append(
+                            GrepMatch(
+                                file=str(filepath.relative_to(base)),
+                                line_number=line_num,
+                                content=line.strip(),
+                            )
+                        )
         except (OSError, PermissionError):
             return
-
-        for line_num, line in enumerate(text.splitlines(), start=1):
-            if len(results) >= max_results:
-                return
-            if regex.search(line):
-                results.append(
-                    GrepMatch(
-                        file=str(filepath.relative_to(base)),
-                        line_number=line_num,
-                        content=line.strip(),
-                    )
-                )
 
     @staticmethod
     @tool_metadata(
