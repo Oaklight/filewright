@@ -21,13 +21,7 @@ except ImportError:  # pragma: no cover - optional dep
     App = object  # type: ignore[assignment,misc]
     ToolTag = None  # type: ignore[assignment,misc]
 
-from filewright import (
-    FileOps,
-    FileReader,
-    FileSearch,
-    PathInfo,
-    __version__,
-)
+from filewright import Filewright, __version__
 
 logger = logging.getLogger(__name__)
 
@@ -47,11 +41,7 @@ def build_registry(**kwargs):
     """Build a :class:`ToolRegistry` with the filewright tools exposed."""
     _require_server_deps()
     registry = ToolRegistry(name="filewright")
-    # Namespaces match toolregistry-hub's tools.yaml entries.
-    registry.register(FileOps, namespace="file_ops")
-    registry.register(FileReader, namespace="reader")
-    registry.register(FileSearch, namespace="fs")
-    registry.register(PathInfo, namespace="fs")
+    registry.register(Filewright, namespace="filewright")
     return registry
 
 

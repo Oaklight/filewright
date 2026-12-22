@@ -17,7 +17,7 @@
 
 **Atomic file operations for LLM agents — safe by default.**
 
-Filewright gives agents a small set of file tools with strong safety defaults: cross-platform atomic writes, encoding-aware edits, symlink/path hardening, and opt-in discovery.
+Filewright gives agents six filesystem tools with cross-platform atomic text writes, encoding-aware edits, and symlink/path hardening.
 
 ## Install
 
@@ -32,29 +32,44 @@ pip install filewright[toolregistry] # ToolRegistry adapter
 ## Quick start
 
 ```python
-from filewright import FileOps
+from filewright import Filewright
 
 # read → edit (digest guards against concurrent changes)
-info = FileOps.read("app.py")
-FileOps.edit("app.py", old_string="foo", new_string="bar", digest=info["digest"])
+info = Filewright.read("app.py")
+Filewright.edit("app.py", old_string="foo", new_string="bar", digest=info["digest"])
 
 # in-range read (agent-friendly pagination)
-FileOps.read("app.py", offset=100, limit=50)
+Filewright.read("app.py", offset=100, limit=50)
 
 # write (new file needs no digest)
-FileOps.write("new.py", content="print('hi')")
+Filewright.write("new.py", content="print('hi')")
 
 # append with encoding preservation
-FileOps.write("log.txt", content="\nmore", digest=info["digest"], mode="append")
+Filewright.write(
+    "log.txt",
+    content="\nmore",
+    digest=Filewright.read("log.txt", digest_only=True)["digest"],
+    mode="append",
+)
 ```
 
 ```python
-from filewright import FileReader, FileSearch, PathInfo
-
-FileReader.read("README.md", offset=1, limit=100)
-FileSearch.grep("TODO", path="src/")
-PathInfo.info("src/filewright/file_ops.py")
+Filewright.read("README.md", offset=1, limit=100, line_numbers=True)
+Filewright.read("paper.pdf", offset=3, limit=5)
+Filewright.search("grep", "TODO", path="src/")
+Filewright.info("src/filewright/file_ops.py")
+Filewright.manage("copy", "app.py", "app-backup.py")
 ```
+
+## Agent tool surface
+
+Register only `Filewright` with ToolRegistry (the standalone server does so by
+default). It exposes `read` (all file formats and raw bytes), `write` (text or
+binary chunks), `edit` (single replacement or batch patch), `search` (glob,
+grep, tree), `info` (metadata/checksum), and `manage` (copy/move/delete).
+Legacy Python classes remain available for existing library callers but are
+not separate agent tools in the default registry. The previous standalone
+server tool names are replaced with the `filewright-*` namespace.
 
 ## Features
 

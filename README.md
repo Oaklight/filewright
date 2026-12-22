@@ -17,7 +17,7 @@
 
 **Atomic file operations for LLM agents — safe by default.**
 
-Filewright gives agents a small set of file tools with strong safety defaults: cross-platform atomic writes, encoding-aware edits, symlink/path hardening, and opt-in discovery.
+Filewright gives agents six filesystem tools with cross-platform atomic text writes, encoding-aware edits, and symlink/path hardening.
 
 ## Install
 
@@ -32,44 +32,73 @@ pip install filewright[toolregistry] # ToolRegistry adapter
 ## Quick start
 
 ```python
-from filewright import FileOps
+from filewright import Filewright
 
 # read → edit (digest guards against concurrent changes)
-info = FileOps.read("app.py")
-FileOps.edit("app.py", old_string="foo", new_string="bar", digest=info["digest"])
+info = Filewright.read("app.py")
+Filewright.edit("app.py", old_string="foo", new_string="bar", digest=info["digest"])
 
 # in-range read (agent-friendly pagination)
-FileOps.read("app.py", offset=100, limit=50)
+Filewright.read("app.py", offset=100, limit=50)
 
 # write (new file needs no digest)
-FileOps.write("new.py", content="print('hi')")
+Filewright.write("new.py", content="print('hi')")
 
 # append with encoding preservation
-FileOps.write("log.txt", content="\nmore", digest=info["digest"], mode="append")
+Filewright.write(
+    "log.txt",
+    content="\nmore",
+    digest=Filewright.read("log.txt", digest_only=True)["digest"],
+    mode="append",
+)
 ```
 
 ```python
-from filewright import FileReader, FileSearch, PathInfo
-
-FileReader.read("README.md", offset=1, limit=100)
-FileSearch.grep("TODO", path="src/")
+Filewright.read("README.md", offset=1, limit=100, line_numbers=True)
+Filewright.read("paper.pdf", offset=3, limit=5)
+Filewright.search("grep", "TODO", path="src/")
+Filewright.info("src/filewright/file_ops.py")
 ```
 
 ```python
-from filewright import ApplyPatch, ChunkedOps
-
-# Multi-file patch (EOL-preserving, digest-guarded, diff capped)
-ApplyPatch.apply_patch([
-    {"path": "a.txt", "action": "add", "new_string": "hello\n"},
-    {"path": "b.txt", "action": "update", "old_string": "foo", "new_string": "bar", "digest": "..."},
-])
+# Multi-file patch (independent operations, not an all-or-nothing transaction)
+Filewright.edit(
+    edits=[
+        {"path": "a.txt", "action": "add", "new_string": "hello\n"},
+        {
+            "path": "b.txt",
+            "action": "update",
+            "old_string": "foo",
+            "new_string": "bar",
+            "digest": "...",
+        },
+    ]
+)
 
 # Chunked binary (sha256-verified, overwrite-guarded)
-ChunkedOps.read_chunk("big.bin", offset=0, length=1024)
-ChunkedOps.write_chunk("out.bin", offset=0, data_b64="...", sha256="...")
-FileSearch.grep("TODO", path="src/")
-PathInfo.info("src/filewright/file_ops.py")
+Filewright.read("big.bin", format="bytes", offset=0, limit=1024)
+Filewright.write("out.bin", content="...", mode="bytes", offset=0, sha256="...")
+Filewright.manage("move", "out.bin", "renamed.bin")
 ```
+
+## Agent tool surface
+
+Register the `Filewright` class alone; the standalone server does this automatically.
+
+| Tool | Operations |
+| --- | --- |
+| `read` | Text with digest and pagination, PDF, notebook, image, binary chunks |
+| `write` | Create, overwrite, append, or write binary chunks |
+| `edit` | Exact replacement or batch patch (check per-item status) |
+| `search` | Glob, regex grep, tree |
+| `info` | Path metadata and optional file checksum |
+| `manage` | Copy, move, delete |
+
+The six tools are eager and require no discovery call. Legacy Python imports
+(`FileOps`, `FileReader`, `FileSearch`, `PathInfo`) remain compatible but should
+not be registered additionally. The standalone server's previous tool names
+are replaced by `filewright-read`, `filewright-write`, `filewright-edit`,
+`filewright-search`, `filewright-info`, and `filewright-manage`.
 
 ## Features
 
@@ -77,8 +106,8 @@ PathInfo.info("src/filewright/file_ops.py")
 - Encoding/BOM/line-ending preservation (utf-8/utf-16 detection, CRLF handling, empty-file utf-8 fallback)
 - Symlink & blocked-device hardening (`BLOCKED_DEVICE_PATHS`, parent-symlink walk)
 - In-range reads (`offset`/`limit`) + binary-extension allowlist
-- Multi-file patches (`ApplyPatch.apply_patch` — add/update/delete/move, EOL-preserving, diff capped ~4 KB)
-- Chunked binary transfer (`ChunkedOps` — stat/read_chunk/write_chunk/copy/move/delete, sha256, arg allowlist, overwrite guard)
+- Multi-file patches (`edit(edits=[...])` — add/update/delete/move, EOL-preserving, diff capped ~4 KB)
+- Chunked binary transfer (`read`/`write` with byte offsets, `info` checksums, `manage` operations)
 - Protected-root & nonexistent-target hardening (`isProtectedPath`/`resolveDeepestExistingAncestor`, symlinked-parent aware)
 - Optional ToolRegistry integration via `filewright[toolregistry]` and standalone server via `filewright[server]` (`filewright-server openapi|mcp|gateway`)
 
