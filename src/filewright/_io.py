@@ -298,6 +298,25 @@ def iter_lines(
             yield take("\r\n" if chunk.startswith("\n") else "\r")
             if chunk.startswith("\n"):
                 idx = 1
+        if "\r" not in chunk and idx < len(chunk):
+            # Fast path: LF-only chunk.  Split once instead of scanning per
+            # line.  Only the first and last segments can continue a line that
+            # spans chunks, so they go through the builder; a segment of at
+            # most cap // 4 characters is at most cap UTF-8 bytes and needs
+            # no truncation check.
+            parts = (chunk[idx:] if idx else chunk).split("\n")
+            tail = parts.pop()
+            if parts:
+                builder.feed(parts[0])
+                yield take("\n")
+                for seg in parts[1:]:
+                    if max_line_bytes is None or len(seg) * 4 <= max_line_bytes:
+                        yield seg + "\n"
+                    else:
+                        builder.feed(seg)
+                        yield take("\n")
+            builder.feed(tail)
+            continue
         while idx < len(chunk):
             next_n = chunk.find("\n", idx)
             next_r = chunk.find("\r", idx)
