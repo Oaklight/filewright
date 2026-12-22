@@ -13,6 +13,7 @@ from filewright.file_ops import ApplyPatchResult, EditItem, FileOps
 from filewright.file_reader import FileReader
 from filewright.file_search import FileSearch
 from filewright.path_info import PathInfo
+from filewright.tools import Filewright
 
 __version__ = "0.13.0"
 
@@ -22,6 +23,7 @@ __all__ = [
     "FileOps",
     "FileReader",
     "FileSearch",
+    "Filewright",
     "GitIgnoreFilter",
     "PathInfo",
     "__version__",

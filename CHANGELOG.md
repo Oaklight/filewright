@@ -11,11 +11,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Compact `Filewright` class for agent integration: six eager tools cover the existing 18 file operations. Text reading returns paginated content and its whole-file digest from one byte stream; PDF, notebook and image handling is automatic by extension.
 - Docker Compose stack with Caddy gateway gating OpenAPI, MCP streamable HTTP, and MCP SSE, plus admin-panel basic auth; `docker/Caddyfile`, `docker/.env.sample`, `docker/compose.dev.yaml`.
 - `filewright-server` accepts `--admin-port` on `openapi`, `mcp`, and `gateway` to enable the core admin panel.
 
 ### Changed
 
+- **Agent API change:** standalone registration exposes only `filewright-read`, `filewright-write`, `filewright-edit`, `filewright-search`, `filewright-info`, and `filewright-manage`. The original Python classes remain available for library compatibility.
 - Docker image/docs/badge target `oaklight/filewright-server`.
 - See hub `toolregistry-hub` changelog for in-flight file-tool work (vendored from hub).
 
