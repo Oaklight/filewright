@@ -69,3 +69,17 @@ jobs:
         run: pip install -e ".[dev,toolregistry]"
       - name: Run tests
         run: pytest tests/ -q
+
+  windows-engine:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.code == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -e ".[dev,toolregistry]"
+      - name: Run focused engine tests
+        run: pytest tests/test_engine_final_review.py tests/test_engine_regressions.py -k "test_cross_process_same_digest_only_one_wins or test_atomic_failure_leaves_original_and_no_temp or test_append_preserves_encoding_without_full_decode or test_capped_page or test_matcher or test_boundary or test_creation or test_batch_move or test_regex_search" -q

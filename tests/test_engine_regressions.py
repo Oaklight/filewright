@@ -26,12 +26,11 @@ def _child_edit(path, old, new, digest, outq):
         outq.put(f"err:{exc} cur={FileOps._digest_file(path)} want={digest}")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX flock semantics")
 def test_cross_process_same_digest_only_one_wins(tmp_path):
     p = str(tmp_path / "race.txt")
     pathlib.Path(p).write_text("original\n")
     digest = FileOps._digest_file(p)
-    ctx = multiprocessing.get_context("fork")
+    ctx = multiprocessing.get_context("spawn" if os.name == "nt" else "fork")
     outq = ctx.Queue()
     procs = [
         ctx.Process(target=_child_edit, args=(p, "original", val, digest, outq))

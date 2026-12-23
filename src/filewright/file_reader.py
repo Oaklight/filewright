@@ -164,6 +164,7 @@ class FileReader:
             raise ValueError("limit must be >= 1")
         effective_limit = limit if limit is not None else _MAX_LINES_DEFAULT
 
+        check_readable_file(path)
         retained: list[str] = []
         retained_bytes = 0
         truncated = False
@@ -173,21 +174,17 @@ class FileReader:
         with TextStream(path) as stream:
             for line in iter_lines(stream.chunks(16384)):
                 total += 1
-                if not (offset <= total < window_end):
+                if truncated or not (offset <= total < window_end):
                     continue
                 # Retain the raw line; line-number rendering happens once,
                 # in _renumber, so prefixes are never applied twice.
                 piece = line
-                piece_bytes = len(piece.encode("utf-8"))
+                rendered = f"{total} | {strip_eol(piece)}" if line_numbers else piece
+                piece_bytes = len(rendered.encode("utf-8")) + (1 if line_numbers else 0)
                 if retained_bytes + piece_bytes > _io.MAX_RESULT_BYTES:
-                    piece = _io._cut_to_bytes(
-                        piece, max(0, _io.MAX_RESULT_BYTES - retained_bytes)
-                    )
                     truncated = True
-                    if piece:
-                        retained.append(piece)
-                        retained_bytes += len(piece.encode("utf-8"))
-                    break
+                    # Keep hashing/counting; the next page starts at this line.
+                    continue
                 retained.append(piece)
                 retained_bytes += piece_bytes
             digest = stream.digest
@@ -302,12 +299,9 @@ class FileReader:
                 clean = strip_eol(line)
                 piece_bytes = len(clean.encode("utf-8"))
                 if retained_bytes + piece_bytes > _io.MAX_RESULT_BYTES:
-                    clean = _io._cut_to_bytes(
-                        clean, max(0, _io.MAX_RESULT_BYTES - retained_bytes)
-                    )
-                    if clean:
-                        selected.append(clean)
-                    break
+                    # Preserve the complete file line count for the header.
+                    retained_bytes = _io.MAX_RESULT_BYTES + 1
+                    continue
                 selected.append(clean)
                 retained_bytes += piece_bytes
         return {"total_lines": total, "lines": selected}

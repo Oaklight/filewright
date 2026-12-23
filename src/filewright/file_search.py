@@ -146,6 +146,9 @@ class FileSearch:
     ) -> list[GrepMatch]:
         """Search file contents using regex.
 
+        Matches are evaluated before output truncation. A line over 1 MiB
+        is rejected explicitly rather than silently changing regex semantics.
+
         Args:
             pattern: Regex pattern to search for.
             path: File or directory to search in. Defaults to current directory.
@@ -195,7 +198,8 @@ class FileSearch:
                 continue
             if file_pattern and not fnmatch.fnmatch(filepath.name, file_pattern):
                 continue
-            FileSearch._grep_file(filepath, regex, target, results, effective_max)
+            if FileSearch._grep_file(filepath, regex, target, results, effective_max):
+                break
 
         return results
 
@@ -206,7 +210,7 @@ class FileSearch:
         base: Path,
         results: list[GrepMatch],
         max_results: int,
-    ) -> None:
+    ) -> bool:
         """Search a single file for regex matches.
 
         Args:
@@ -219,7 +223,14 @@ class FileSearch:
         # Incremental, bounded-memory: stream via the shared _io primitives;
         # each line is capped at MAX_LINE_BYTES and the remainder consumed
         # without retention, so a huge line never allocates in full.
-        from filewright._io import MAX_LINE_BYTES, iter_lines
+        from filewright._io import (
+            MAX_RESULT_BYTES,
+            iter_lines,
+            strip_eol,
+            truncate_line_bytes,
+        )
+
+        used = sum(len(hit["content"].encode("utf-8")) for hit in results)
 
         def _chunks():
             raw = open(filepath, "rb", buffering=8192)  # noqa: SIM115
@@ -238,19 +249,29 @@ class FileSearch:
         except ValueError:
             rel = str(filepath)
         try:
-            for line_num, line in enumerate(iter_lines(_chunks(), MAX_LINE_BYTES), 1):
+            # Match against the complete line, never a truncated prefix or
+            # synthetic marker. Arbitrary regexes need complete input; fail
+            # explicitly for exceptionally long lines instead of missing hits.
+            for line_num, line in enumerate(
+                iter_lines(_chunks(), 1024 * 1024, strict=True), 1
+            ):
                 if len(results) >= max_results:
-                    return
-                if regex.search(line):
+                    return True
+                if regex.search(strip_eol(line)):
+                    content = truncate_line_bytes(line.strip())
+                    used += len(content.encode("utf-8"))
+                    if used > MAX_RESULT_BYTES:
+                        return True
                     results.append(
                         GrepMatch(
                             file=rel,
                             line_number=line_num,
-                            content=line.strip(),
+                            content=content,
                         )
                     )
         except (OSError, PermissionError):
-            return
+            return False
+        return False
 
     @staticmethod
     @tool_metadata(

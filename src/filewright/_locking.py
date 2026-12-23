@@ -13,7 +13,6 @@ import hashlib
 import os
 import tempfile
 import threading
-import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -82,13 +81,9 @@ def _open_lock_file(path: str):
 def _acquire_process_lock(fd: int) -> None:
     try:
         if os.name == "nt":  # pragma: no cover - exercised on Windows
-            while True:
-                try:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                    return
-                except OSError:
-                    time.sleep(0.05)
+            os.lseek(fd, 0, os.SEEK_SET)
+            # LK_LOCK has a finite retry window; raise if it cannot acquire.
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
         else:
             fcntl.flock(fd, fcntl.LOCK_EX)
     except OSError as exc:

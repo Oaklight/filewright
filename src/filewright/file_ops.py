@@ -14,7 +14,6 @@ import hashlib
 import os
 import shutil
 import stat
-from collections import deque
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
@@ -62,7 +61,6 @@ from ._io import (
     digest_file,
     iter_lines,
     normalized_chunks,
-    strip_eol,
     truncate_line_bytes,
     write_all,
 )
@@ -234,107 +232,52 @@ _LITERAL_DIGEST_ERROR = "File changed since digest was issued; read it again"
 
 
 def _count_lines(chunks) -> int:  # type: ignore[no-untyped-def]
-    n = 0
-    pending_cr = False
+    return sum(1 for _ in iter_lines(chunks))
+
+
+def _match_pieces(chunks, needle: str):
+    """Yield (text, matched) with the same non-overlapping semantics as str.replace.
+
+    Only the unconsumed suffix can cross a chunk boundary. In particular a
+    suffix belonging to an already emitted match must never be searched again.
+    """
+    if not needle:
+        # Empty text is allowed only for a unique batch update of an empty file.
+        yield "", True
+        for chunk in chunks:
+            yield chunk, False
+        return
+    tail = ""
+    keep = len(needle) - 1
     for chunk in chunks:
-        if pending_cr:
-            n += 1
-            pending_cr = False
-            if chunk.startswith("\n"):
-                chunk = chunk[1:]
-        if chunk.endswith("\r"):
-            pending_cr = True
-            chunk = chunk[:-1]
-        n += chunk.count("\n") + chunk.count("\r")
-    if pending_cr:
-        n += 1
-    return n
-
-
-class _DiffBuilder:
-    """Bounded unified-diff context for one streaming replacement."""
-
-    MAX_HUNK_LINES = 64
-
-    def __init__(self, path: str):
-        self.path = path
-        self.before: deque[str] = deque(maxlen=3)
-        self.after: deque[str] = deque(maxlen=3)
-        self.before_start = 0
-        self.old_start = 0
-        self.old_count = 0
-        self.new_count = 0
-        self.old_lines: list[str] = []
-        self.new_lines: list[str] = []
-        self.started = False
-        self.finished = False
-        self.overflow = False
-
-    def _note_overflow(self) -> None:
-        if not self.overflow:
-            self.overflow = True
-
-    def begin(self, line_no: int) -> None:
-        self.started = True
-        self.before_start = max(1, line_no - 3)
-        self.old_start = line_no
-
-    def feed_before(self, line: str) -> None:
-        if not self.started:
-            self.before.append(strip_eol(line))
-
-    def feed_old(self, line: str) -> None:
-        self.old_count += 1
-        if len(self.old_lines) < self.MAX_HUNK_LINES:
-            self.old_lines.append(strip_eol(line))
-        else:
-            self._note_overflow()
-
-    def feed_new(self, line: str) -> None:
-        self.new_count += 1
-        if len(self.new_lines) < self.MAX_HUNK_LINES:
-            self.new_lines.append(strip_eol(line))
-        else:
-            self._note_overflow()
-
-    def feed_after(self, line: str) -> None:
-        if len(self.after) < 3:
-            self.after.append(strip_eol(line))
-
-    def finish(self) -> str:
-        if not self.started:
-            return ""
-        self.finished = True
-        new_start = max(1, self.before_start)
-        old_span = len(self.before) + self.old_count + len(self.after)
-        new_span = len(self.before) + self.new_count + len(self.after)
-        parts = [
-            f"--- a/{self.path}",
-            f"+++ b/{self.path}",
-            f"@@ -{self.before_start},{old_span} +{new_start},{new_span} @@",
-        ]
-        parts.extend(" " + line for line in self.before)
-        for line in self.old_lines:
-            parts.append("-" + truncate_line_bytes(line))
-        for line in self.new_lines:
-            parts.append("+" + truncate_line_bytes(line))
-        parts.extend(" " + line for line in self.after)
-        if self.overflow:
-            parts.append("... [hunk truncated]")
-        return cap_bytes("\n".join(parts))
+        text = tail + chunk
+        cursor = 0
+        while (idx := text.find(needle, cursor)) != -1:
+            if idx > cursor:
+                yield text[cursor:idx], False
+            yield needle, True
+            cursor = idx + len(needle)
+        boundary = max(cursor, len(text) - keep)
+        if boundary > cursor:
+            yield text[cursor:boundary], False
+        tail = text[boundary:]
+    if tail:
+        yield tail, False
 
 
 class _TextPass:
-    """Two-pass streaming text transaction shared by edit/write/apply_patch.
+    """Digest-validated, bounded-memory scan and atomic replacement."""
 
-    ``scan`` hashes and measures the file without retaining content (apart
-    from bounded match candidates).  ``transform`` streams the replacement
-    into an :class:`AtomicTemp` inside the same lock, hashing the output as
-    it goes, so the returned digest never requires a re-read.
-    """
+    PREVIEW_CHARS = 32768
 
     @staticmethod
-    def scan(path: str, old_n: str | None, *, need_match: bool) -> dict[str, Any]:
+    def scan(
+        path: str,
+        old_n: str | None,
+        *,
+        need_match: bool,
+        start_line: int | None = None,
+    ) -> dict[str, Any]:
         stats = LineEndingStats()
         info: dict[str, Any] = {
             "encoding": "utf-8",
@@ -342,56 +285,61 @@ class _TextPass:
             "digest": None,
             "eol": "\n",
             "count": 0,
-            "keep": None,  # "all" | "first" | {"pos": int}
             "first_pos": None,
-            "first_line": 0,
-            "matches": None,
-            "line_count": 0,
+            "nearest_pos": None,
+            "preview": None,
         }
+        preview = []
+        preview_size = 0
+        preview_complete = True
         with TextStream(path) as stream:
             info["encoding"] = stream.encoding
             info["bom"] = stream.bom
+
+            def measured():
+                for raw in stream.chunks():
+                    stats.feed(raw)
+                    yield raw
+
+            def observed():
+                nonlocal preview_size, preview_complete
+                for piece in normalized_chunks(measured()):
+                    if preview_complete:
+                        preview_size += len(piece)
+                        if preview_size <= _TextPass.PREVIEW_CHARS:
+                            preview.append(piece)
+                        else:
+                            preview.clear()
+                            preview_complete = False
+                    yield piece
+
             if need_match:
-                tail = ""
-                line_no = 1
+                assert old_n is not None
                 pos = 0
-
-                def _counted(gen):  # feed EOL stats from raw (pre-normalised) text
-                    for piece in gen:
-                        stats.feed(piece)
-                        yield piece
-
-                for chunk in normalized_chunks(_counted(stream.chunks())):
-                    joined = tail + chunk
-                    start = 0
-                    while True:
-                        idx = joined.find(old_n, start)  # type: ignore[arg-type]
-                        if idx == -1:
-                            break
-                        absolute = pos - len(tail) + idx
-                        line_at = line_no - tail.count("\n") + joined[:idx].count("\n")
-                        if info["first_pos"] is None:
-                            info["first_pos"] = absolute
-                            info["first_line"] = line_at
+                line = 1
+                best_distance = None
+                for piece, match in _match_pieces(observed(), old_n):
+                    if match:
                         info["count"] += 1
-                        start = idx + len(old_n)  # type: ignore[arg-type]
-                    line_no += chunk.count("\n")
-                    holdback = max(0, len(old_n) - 1) if old_n else 0  # type: ignore[arg-type]
-                    tail = joined[-holdback:] if holdback else ""
-                    pos += len(chunk)
+                        if info["first_pos"] is None:
+                            info["first_pos"] = pos
+                        if start_line is not None:
+                            distance = abs(line - start_line)
+                            if best_distance is None or distance < best_distance:
+                                best_distance = distance
+                                info["nearest_pos"] = pos
+                    elif not old_n:
+                        info["count"] += len(piece)
+                    pos += len(piece)
+                    line += piece.count("\n")
             else:
-                for chunk in stream.chunks():
-                    stats.feed(chunk)
+                for _ in observed():
+                    pass
             info["digest"] = stream.digest
-        stats.finish()
         info["eol"] = stats.dominant
+        if preview_complete:
+            info["preview"] = "".join(preview)
         return info
-
-    @staticmethod
-    def _encode_chunk(text: str, encoding: str, eol: str) -> bytes:
-        if eol == "\r\n":
-            text = text.replace("\n", "\r\n")
-        return text.encode(base_codec(encoding))
 
     @staticmethod
     def transform(
@@ -400,155 +348,69 @@ class _TextPass:
         encoding: str,
         bom: bytes,
         eol: str,
-        mode: str,
-        old_n: str | None = None,
-        new_n: str | None = None,
-        replace_pos: int | None = None,
-        replacement_override_lines: list[str] | None = None,
-        expected_digest: str | None = None,
-        count_lines: bool = False,
-    ) -> tuple[str, str, int]:
-        """Stream *path* through a replacement into an atomic temp file.
+        old_n: str,
+        new_n: str,
+        replace_pos: int | None,
+        expected_digest: str,
+        old_preview: str | None,
+    ) -> tuple[str, str]:
+        """Replace using the same matcher as scan; hash both streams.
 
-        mode: ``copy`` (verbatim, no normalisation), ``replace`` (normalise
-        EOL then replace), or ``override`` (write only the override text,
-        used for full-content update in apply_patch).
-        Returns ``(new_digest, diff, total_new_lines)``.
+        Small edits retain an exact unified diff. Large files return an
+        explicit bounded change summary, not a misleading partial patch.
         """
         hasher = hashlib.sha256()
-        diff = _DiffBuilder(path)
-        total_new = 0
-        new_line_no = 1
-        with AtomicTemp(path) as tmp:
-
-            def emit_text(piece: str, *, is_new: bool = False) -> None:
-                nonlocal total_new, new_line_no
-                if not piece:
-                    return
-                raw = _TextPass._encode_chunk(piece, encoding, eol)
-                hasher.update(raw)
-                tmp.write(raw)
-                for _ in iter_lines([piece], None):
-                    total_new += 1
-
-            def emit_bytes(raw: bytes) -> None:
-                hasher.update(raw)
-                tmp.write(raw)
-
+        pos = 0
+        count = 0
+        first_line = None
+        line = 1
+        preview: list[str] = []
+        preview_size = 0
+        preview_complete = old_preview is not None
+        with AtomicTemp(path) as tmp, TextStream(path) as stream:
             if bom:
-                emit_bytes(bom)
-
-            if mode == "override":
-                # Unused: full-content updates are written by apply_patch
-                # directly.  Kept out of the streaming path on purpose.
-                raise ValueError("override mode is handled by apply_patch")
-
-            if mode == "copy":
-                with open(path, "rb", buffering=0) as fin:
-                    first = True
-                    while chunk := fin.read(_io.CHUNK_SIZE):
-                        if first and bom and chunk.startswith(bom):
-                            chunk = chunk[len(bom) :]
-                            first = False
-                            if not chunk:
-                                continue
-                        emit_bytes(chunk)
-                    stats_n = 0
-                # count lines streamed above
-                with TextStream(path) as ts:
-                    stats_n = _count_lines(normalized_chunks(ts.chunks(16384)))
-                tmp.commit()
-                return hasher.hexdigest(), "", stats_n
-
-            # mode == "replace"
-            assert old_n is not None and new_n is not None
-            keep_all = replace_pos is None
-            done_single = False
-            tail = ""
-            absolute_pos = 0
-            cur_line = 1
-            replaced_at_line: int | None = None
-            with TextStream(path) as stream:
-                for chunk in normalized_chunks(stream.chunks()):
-                    joined = tail + chunk
-                    start = 0
-                    piece_start = 0
-                    while True:
-                        idx = joined.find(old_n, start)
-                        if idx == -1:
-                            break
-                        match_abs = absolute_pos - len(tail) + idx
-                        do_replace = keep_all or (
-                            not done_single and match_abs == replace_pos
-                        )
-                        if do_replace and replaced_at_line is None:
-                            replaced_at_line = (
-                                cur_line - tail.count("\n") + joined[:idx].count("\n")
-                            )
-                            diff.begin(replaced_at_line)
-                        before_text = joined[piece_start:idx]
-                        if before_text:
-                            if (
-                                diff.started
-                                and not diff.finished
-                                and replaced_at_line is not None
-                                and not do_replace
-                            ):
-                                for ln in iter_lines([before_text], None):
-                                    diff.feed_old(ln)
-                            elif not diff.started:
-                                for ln in iter_lines([before_text], None):
-                                    diff.feed_before(ln)
-                            emit_text(before_text)
-                            cur_line += before_text.count("\n")
-                        if do_replace:
-                            match_text = joined[idx : idx + len(old_n)]
-                            for ln in iter_lines([match_text], None):
-                                diff.feed_old(ln)
-                            emit_text(new_n, is_new=True)
-                            for ln in iter_lines([new_n], None):
-                                diff.feed_new(ln)
-                            if not keep_all:
-                                done_single = True
-                        else:
-                            emit_text(old_n)
-                            if diff.started and not diff.finished:
-                                for ln in iter_lines([old_n], None):
-                                    diff.feed_old(ln)
-                        start = idx + len(old_n)
-                        piece_start = start
-                        # continue scanning within joined
-                    rest = joined[piece_start:]
-                    holdback = max(0, len(old_n) - 1)
-                    emit_upto = rest[: len(rest) - holdback] if holdback else rest
-                    tail = rest[len(rest) - holdback :] if holdback else ""
-                    if emit_upto:
-                        if not diff.started:
-                            for ln in iter_lines([emit_upto], None):
-                                diff.feed_before(ln)
-                        if (
-                            diff.started
-                            and not diff.finished
-                            and replaced_at_line is not None
-                        ):
-                            for ln in iter_lines([emit_upto], None):
-                                diff.feed_after(ln)
-                        emit_text(emit_upto)
-                        cur_line += emit_upto.count("\n")
-                    absolute_pos += len(chunk)
-                # flush tail
-                if tail:
-                    if not diff.started:
-                        for ln in iter_lines([tail], None):
-                            diff.feed_before(ln)
-                    elif diff.started and not diff.finished:
-                        for ln in iter_lines([tail], None):
-                            diff.feed_after(ln)
-                    emit_text(tail)
-                    cur_line += tail.count("\n")
-            diff_text = diff.finish()
+                hasher.update(bom)
+                tmp.write(bom)
+            for piece, match in _match_pieces(
+                normalized_chunks(stream.chunks()), old_n
+            ):
+                if match and (replace_pos is None or pos == replace_pos):
+                    out = new_n
+                    count += 1
+                    if first_line is None:
+                        first_line = line
+                else:
+                    out = piece
+                pos += len(piece)
+                line += piece.count("\n")
+                if preview_complete:
+                    preview_size += len(out)
+                    if preview_size <= _TextPass.PREVIEW_CHARS:
+                        preview.append(out)
+                    else:
+                        preview.clear()
+                        preview_complete = False
+                if eol == "\r\n":
+                    out = out.replace("\n", "\r\n")
+                raw = out.encode(base_codec(encoding))
+                hasher.update(raw)
+                tmp.write(raw)
+            if stream.digest != expected_digest or count == 0:
+                raise ValueError(_LITERAL_DIGEST_ERROR)
+            # A changed source between scans must not commit. Non-cooperating
+            # external writers can still race the final rename.
+            if preview_complete and old_preview is not None:
+                diff = FileOps._make_patch_diff(path, old_preview, "".join(preview))
+            else:
+                diff = (
+                    f"Updated {path}: {count} replacement(s), first at line {first_line}.\n"
+                    f"-{old_n[:200]}\n+{new_n[:200]}\n"
+                    "... [full diff omitted for large edit]"
+                )
+            # Close the read handle before os.replace (required on Windows).
+            stream.close()
             tmp.commit()
-        return hasher.hexdigest(), diff_text, total_new
+        return hasher.hexdigest(), diff
 
 
 def _guarded_path(path: str, *, must_not_be_symlink: bool = True) -> None:
@@ -760,12 +622,14 @@ class FileOps:
     @staticmethod
     def _make_patch_diff(path: str, old: str, new: str) -> str:
         """Bounded unified diff for small in-memory texts (legacy helper)."""
-        old_lines = old.splitlines()[:512]
-        new_lines = new.splitlines()[:512]
-        if len(old.splitlines()) > 512 or len(new.splitlines()) > 512:
+        if max(len(old), len(new)) > _TextPass.PREVIEW_CHARS:
             return cap_bytes(
                 f"--- a/{path}\n+++ b/{path}\n... [diff truncated: large file]"
             )
+        old_lines = old.splitlines()
+        new_lines = new.splitlines()
+        if max(len(old_lines), len(new_lines)) > 512:
+            return f"--- a/{path}\n+++ b/{path}\n... [diff truncated: large file]"
         import difflib
 
         raw = "\n".join(
@@ -828,19 +692,16 @@ class FileOps:
         """Streaming edit: two bounded-memory passes under one lock.
 
         Pass 1 hashes the file for digest validation and locates the match
-        (count plus the position nearest ``start_line``).  Pass 2 streams the
-        replacement into an ``AtomicTemp`` while hashing the output, so no
-        full copy of the file, the new content, or the diff is ever built.
+        (count plus the position nearest ``start_line``). Pass 2 streams the
+        replacement into an ``AtomicTemp`` while hashing the output. Diff
+        construction is limited to small previews.
         Returns ``(diff, new_digest)``.
         """
         old_n = old_str.replace("\r\n", "\n")
         new_n = new_str.replace("\r\n", "\n")
         _require_digest(path, digest)
         with path_locks(path):
-            scan = _TextPass.scan(path, old_n, need_match=True)
-            FileOps._assert_digest_current(path, digest) if scan[
-                "digest"
-            ] != digest else None
+            scan = _TextPass.scan(path, old_n, need_match=True, start_line=start_line)
             if scan["digest"] != digest:
                 raise ValueError(_LITERAL_DIGEST_ERROR)
             count = scan["count"]
@@ -851,57 +712,23 @@ class FileOps:
             elif replace_all:
                 replace_pos = None
             elif start_line is not None:
-                # Re-scan only for the position nearest start_line.  Positions
-                # are character offsets in normalised text; track the nearest
-                # line during this bounded second scan.
-                replace_pos = FileOps._find_nearest(path, old_n, start_line)
+                replace_pos = scan["nearest_pos"]
             else:
                 raise ValueError(
                     f"old_string found {count} times; use replace_all or start_line"
                 )
-            new_digest, diff, _lines = _TextPass.transform(
+            new_digest, diff = _TextPass.transform(
                 path,
                 encoding=scan["encoding"],
                 bom=scan["bom"],
                 eol=scan["eol"],
-                mode="replace",
                 old_n=old_n,
                 new_n=new_n,
                 replace_pos=replace_pos,
                 expected_digest=digest,
+                old_preview=scan["preview"],
             )
-            # transform commits under the same lock; verify digest chain.
-            if digest_file(path) != new_digest:  # pragma: no cover - defensive
-                raise RuntimeError("post-commit digest verification failed")
             return FileOps._cap_diff(diff), new_digest
-
-    @staticmethod
-    def _find_nearest(path: str, old_n: str, start_line: int) -> int:
-        best: int | None = None
-        best_distance: int | None = None
-        tail = ""
-        line_no = 1
-        pos = 0
-        with TextStream(path) as stream:
-            for chunk in normalized_chunks(stream.chunks()):
-                joined = tail + chunk
-                start = 0
-                while True:
-                    idx = joined.find(old_n, start)
-                    if idx == -1:
-                        break
-                    line_at = line_no - tail.count("\n") + joined[:idx].count("\n")
-                    distance = abs(line_at - start_line)
-                    if best_distance is None or distance < best_distance:
-                        best_distance = distance
-                        best = pos - len(tail) + idx
-                    start = idx + len(old_n)
-                line_no += chunk.count("\n")
-                holdback = max(0, len(old_n) - 1)
-                tail = joined[-holdback:] if holdback else ""
-                pos += len(chunk)
-        assert best is not None
-        return best
 
     # ======================
     #  Public Tools
@@ -954,7 +781,7 @@ class FileOps:
             Dict with ``digest``, ``is_symlink``, ``real_path``, and
             (unless ``digest_only``) ``content``.
         """
-        from filewright.file_reader import FileReader
+        from filewright.file_reader import FileReader, check_readable_file
 
         if FileOps._is_blocked_device(path):
             raise ValueError(
@@ -968,21 +795,24 @@ class FileOps:
                 "Use FileReader.read_image / read_pdf / read_notebook for those formats."
             )
         if digest_only:
+            check_readable_file(path)
             return ReadResult(
                 digest=digest_file(path),
                 is_symlink=os.path.islink(path),
                 real_path=FileOps._real_path(path),
             )
         window = FileReader.read_text_window(
-            path, offset or 1, limit, line_numbers=False
+            path,
+            1 if offset is None else offset,
+            limit if limit is not None else 2**63 - 1,
+            line_numbers=False,
         )
         content = window["content"]
         if offset is not None or limit is not None:
             # Legacy FileOps.read normalised EOLs and re-joined the slice,
             # dropping the trailing newline; preserve that exact behaviour.
             content = content.replace("\r\n", "\n")
-            if content.endswith("\n"):
-                content = content[:-1]
+            content = "\n".join(content.splitlines())
         return ReadResult(
             digest=window["digest"],
             is_symlink=os.path.islink(path),
@@ -1077,6 +907,8 @@ class FileOps:
         normalised = content.replace("\r\n", "\n")
         with path_locks(path):
             exists = os.path.exists(path)
+            if digest is not None and not exists:
+                raise ValueError(_LITERAL_DIGEST_ERROR)
             if exists:
                 _require_digest(path, digest)
                 scan = _TextPass.scan(path, None, need_match=False)
@@ -1095,7 +927,9 @@ class FileOps:
                         while chunk := fin.read(_io.CHUNK_SIZE):
                             hasher.update(chunk)
                             tmp.write(chunk)
-                    raw_tail = normalised.encode(base_codec(encoding))
+                    if hasher.hexdigest() != digest:
+                        raise ValueError(_LITERAL_DIGEST_ERROR)
+                    raw_tail = content.encode(base_codec(encoding))
                     hasher.update(raw_tail)
                     tmp.write(raw_tail)
                 else:
@@ -1103,9 +937,13 @@ class FileOps:
                         hasher.update(bom)
                         tmp.write(bom)
                     body = (
-                        normalised.replace("\n", "\r\n")
-                        if eol == "\r\n"
-                        else normalised
+                        content
+                        if not exists or os.stat(path).st_size == 0
+                        else (
+                            normalised.replace("\n", "\r\n")
+                            if eol == "\r\n"
+                            else normalised
+                        )
                     )
                     raw_body = body.encode(base_codec(encoding))
                     hasher.update(raw_body)
@@ -1253,7 +1091,9 @@ class FileOps:
                     with path_locks(path):
                         scan = _TextPass.scan(
                             path,
-                            old_string.replace("\r\n", "\n") if old_string else None,
+                            old_string.replace("\r\n", "\n")
+                            if old_string is not None
+                            else None,
                             need_match=old_string is not None
                             and new_string is not None,
                         )
@@ -1285,15 +1125,16 @@ class FileOps:
                                     }
                                 )
                                 continue
-                            new_digest, diff, _ = _TextPass.transform(
+                            new_digest, diff = _TextPass.transform(
                                 path,
                                 encoding=encoding,
                                 bom=bom,
                                 eol=eol,
-                                mode="replace",
                                 old_n=old_n,
                                 new_n=new_n,
                                 replace_pos=scan["first_pos"],
+                                expected_digest=scan["digest"],
+                                old_preview=scan["preview"],
                             )
                         elif new_string is not None:
                             # Full-content update: stream a fresh atomic file
@@ -1315,7 +1156,12 @@ class FileOps:
                                 tmp.write(raw_body)
                                 tmp.commit()
                             new_digest = hasher.hexdigest()
-                            diff = FileOps._make_patch_diff(path, "", "")
+                            diff = (
+                                FileOps._make_patch_diff(path, scan["preview"], body)
+                                if scan["preview"] is not None
+                                and len(body) <= _TextPass.PREVIEW_CHARS
+                                else f"Updated {path}: ... [full diff omitted for large edit]"
+                            )
                         else:
                             results.append(
                                 {
@@ -1394,13 +1240,19 @@ class FileOps:
                     FileOps._assert_not_symlink(path)
                     FileOps._assert_not_symlink(move_path)
                     with path_locks(path, move_path):
+                        if canonical_key(path) == canonical_key(move_path) or (
+                            os.path.exists(move_path)
+                            and os.path.samefile(path, move_path)
+                        ):
+                            raise ValueError("source and destination are the same file")
+                        if os.path.isdir(move_path):
+                            raise IsADirectoryError(move_path)
                         if digest is not None and digest != digest_file(path):
                             raise ValueError(_LITERAL_DIGEST_ERROR)
                         parent = os.path.dirname(os.path.abspath(move_path))
                         if parent and not os.path.exists(parent):
                             os.makedirs(parent, exist_ok=True)
-                        copy_streaming(path, move_path)
-                        os.unlink(path)
+                        shutil.move(path, move_path)
                     diff_parts.append(f"rename from {path}\nrename to {move_path}")
                     results.append(
                         {
@@ -1620,6 +1472,10 @@ class FileOps:
         if d.parent and str(d.parent) != ".":
             d.parent.mkdir(parents=True, exist_ok=True)
         with path_locks(src, dst):
+            if d.exists() and not overwrite:
+                raise FileExistsError(f"destination exists: {d} (pass overwrite=True)")
+            if d.exists() and os.path.samefile(s, d):
+                raise ValueError(f"source and destination are the same file: {s}")
             if d.exists() and overwrite:
                 if d.is_dir() and not s.is_dir():
                     raise IsADirectoryError(str(d))

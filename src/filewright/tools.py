@@ -41,8 +41,9 @@ class Filewright:
     ) -> Any:
         """Read files; automatically detect text, PDF, notebook, image or binary format.
 
-        Text returns exact content, a digest (required by edit/write), total_lines
-        and next_offset. Use format=text to read raw notebook JSON. Images return
+        Text returns a bounded page, whole-file digest (required by edit/write),
+        total_lines and next_offset. Truncated long lines can be read in bytes
+        mode. Use format=text for raw notebook JSON. Images return
         native multimodal content; bytes returns base64 and chunk SHA-256.
 
         Args:
@@ -156,6 +157,7 @@ class Filewright:
     @tool_metadata(
         tags={ToolTag.FILE_SYSTEM, ToolTag.READ_ONLY},
         read_only_hint=True,
+        destructive_hint=False,
         idempotent_hint=True,
         open_world_hint=False,
     )
@@ -203,6 +205,7 @@ class Filewright:
     @tool_metadata(
         tags={ToolTag.FILE_SYSTEM, ToolTag.READ_ONLY},
         read_only_hint=True,
+        destructive_hint=False,
         idempotent_hint=True,
         open_world_hint=False,
     )

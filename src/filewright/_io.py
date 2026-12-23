@@ -17,6 +17,7 @@ import contextlib
 import hashlib
 import io
 import os
+import shutil
 import stat
 import tempfile
 import uuid
@@ -269,7 +270,10 @@ class _LineBuilder:
 
 
 def iter_lines(
-    chunks: Iterable[str], max_line_bytes: int | None = MAX_LINE_BYTES
+    chunks: Iterable[str],
+    max_line_bytes: int | None = MAX_LINE_BYTES,
+    *,
+    strict: bool = False,
 ) -> Iterator[str]:
     """Yield lines with original endings, splitting on ``\\r\\n``/``\\r``/``\\n``.
 
@@ -278,12 +282,20 @@ def iter_lines(
     peak memory stays bounded regardless of input line length.
     """
     builder = _LineBuilder(max_line_bytes)
+
+    def take(ending: str) -> str:
+        if strict and builder.truncated:
+            raise ValueError(
+                f"Line exceeds {max_line_bytes} byte search limit; use byte reads"
+            )
+        return builder.take(ending)
+
     pending_cr = False
     for chunk in chunks:
         idx = 0
         if pending_cr:
             pending_cr = False
-            yield builder.take("\r\n" if chunk.startswith("\n") else "\r")
+            yield take("\r\n" if chunk.startswith("\n") else "\r")
             if chunk.startswith("\n"):
                 idx = 1
         while idx < len(chunk):
@@ -300,19 +312,19 @@ def iter_lines(
                     break
                 builder.feed(chunk[idx:next_r])
                 if chunk[next_r + 1] == "\n":
-                    yield builder.take("\r\n")
+                    yield take("\r\n")
                     idx = next_r + 2
                 else:
-                    yield builder.take("\r")
+                    yield take("\r")
                     idx = next_r + 1
             else:
                 builder.feed(chunk[idx:next_n])
-                yield builder.take("\n")
+                yield take("\n")
                 idx = next_n + 1
     if pending_cr:
-        yield builder.take("\r")
+        yield take("\r")
         return
-    tail = builder.take("")
+    tail = take("")
     if tail:
         yield tail
 
@@ -386,9 +398,9 @@ class AtomicTemp:
                 self.write(chunk)
 
     def commit(self) -> None:
-        if seq := self._orig_mode:
-            with contextlib.suppress(OSError):
-                os.fchmod(self.fd, seq)
+        if self._orig_mode is not None:
+            with contextlib.suppress(AttributeError, OSError):
+                os.fchmod(self.fd, self._orig_mode)
         os.fsync(self.fd)
         os.close(self.fd)
         self.fd = -1
@@ -428,6 +440,11 @@ def copy_streaming(src: str, dst: str) -> None:
     with AtomicTemp(dst) as tmp, open(src, "rb", buffering=0) as fin:
         while chunk := fin.read(CHUNK_SIZE):
             tmp.write(chunk)
+        # Preserve copy2's source permissions and timestamps. Apply metadata
+        # to the temporary inode rather than the visible destination.
+        assert tmp.tmp_path is not None
+        shutil.copystat(src, tmp.tmp_path)
+        tmp._orig_mode = None
         tmp.commit()
 
 
