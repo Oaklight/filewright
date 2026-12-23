@@ -94,3 +94,24 @@ def test_digest_incremental_matches_full(tmp_path):
     pathlib.Path(p).write_bytes(data)
     assert FileOps._digest_file(p) == hashlib.sha256(data).hexdigest()
     assert Filewright.read(p)["digest"] == hashlib.sha256(data).hexdigest()
+
+
+def test_iter_lines_lf_fast_path_matches_reference_splitting():
+    import random
+
+    from filewright._io import iter_lines
+
+    def reference(chunks, cap):
+        # Same contract via the generic path: force it by injecting a CR-free
+        # one-character-per-chunk stream, which never takes the fast path.
+        return list(iter_lines((c for ch in chunks for c in ch), cap))
+
+    rng = random.Random(11)
+    alphabet = ["a", "é", "日", "\n", "\n", " ", "\r", "\r\n"]
+    for _ in range(3000):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randrange(0, 50)))
+        cuts = sorted(rng.randrange(0, len(text) + 1) for _ in range(3))
+        pairs = zip([0, *cuts], [*cuts, len(text)], strict=True)
+        chunks = [text[a:b] for a, b in pairs if a != b]
+        for cap in (None, 3, 40, 262144):
+            assert list(iter_lines(iter(chunks), cap)) == reference(chunks, cap)
