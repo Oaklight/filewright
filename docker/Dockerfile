@@ -44,20 +44,20 @@ RUN PIP_FLAGS="--no-cache-dir"; \
         esac; \
     done; \
     if [ -n "$LOCAL_WHEEL" ] && [ -f "/tmp/dist/$LOCAL_WHEEL" ]; then \
-        echo "Installing from local wheel: $LOCAL_WHEEL[server]"; \
-        pip install $PIP_FLAGS "/tmp/dist/${LOCAL_WHEEL}[server]"; \
+        echo "Installing from local wheel: $LOCAL_WHEEL[server-all]"; \
+        pip install $PIP_FLAGS "/tmp/dist/${LOCAL_WHEEL}[server-all]"; \
     elif [ -n "$EXTRA_INDEX_URL" ] && [ -n "$PACKAGE_VERSION" ]; then \
         echo "Installing filewright==$PACKAGE_VERSION from $EXTRA_INDEX_URL (no-deps)"; \
         pip install $PIP_FLAGS --extra-index-url "$EXTRA_INDEX_URL" --no-deps \
-            "filewright[server]==$PACKAGE_VERSION"; \
+            "filewright[server-all]==$PACKAGE_VERSION"; \
         echo "Installing dependencies from PyPI"; \
-        pip install $PIP_FLAGS "filewright[server]==$PACKAGE_VERSION"; \
+        pip install $PIP_FLAGS "filewright[server-all]==$PACKAGE_VERSION"; \
     elif [ -n "$PACKAGE_VERSION" ]; then \
-        echo "Installing filewright[server]==$PACKAGE_VERSION"; \
-        pip install $PIP_FLAGS "filewright[server]==$PACKAGE_VERSION"; \
+        echo "Installing filewright[server-all]==$PACKAGE_VERSION"; \
+        pip install $PIP_FLAGS "filewright[server-all]==$PACKAGE_VERSION"; \
     else \
-        echo "Installing latest filewright[server] from PyPI"; \
-        pip install $PIP_FLAGS "filewright[server]"; \
+        echo "Installing latest filewright[server-all] from PyPI"; \
+        pip install $PIP_FLAGS "filewright[server-all]"; \
     fi && \
     rm -rf /tmp/dist/
 
