@@ -1,15 +1,21 @@
-"""Atomic file operations toolkit for LLM agents."""
+"""Atomic file operations toolkit for LLM agents.
+
+``FileOps`` owns every mutation and its lifecycle (text read/write/edit,
+batch patch, chunked transfer, copy/move/delete).  All byte-level work is
+delegated to :mod:`filewright._io` (buffering, encoding, hashing, atomic
+commit) and all coordination to :mod:`filewright._locking` (bounded thread
+locks plus fail-fast process locks).  ``FileReader`` owns reads; this module
+keeps its legacy read methods as thin delegations to that owner.
+"""
 
 import base64
 import contextlib
-import difflib
 import hashlib
 import os
 import shutil
 import stat
-import tempfile
-import uuid
 from pathlib import Path
+from typing import Any, Literal, TypedDict
 
 try:
     from filewright._path.policy import enforcePolicy  # type: ignore[import-not-found]
@@ -18,8 +24,6 @@ except ImportError:
     def enforcePolicy(path, **kw):  # type: ignore[no-redef]
         return
 
-
-from typing import Any, Literal, TypedDict
 
 # Guards/path-resolve are optional (not yet committed in all branches); fall back to no-op
 try:
@@ -37,13 +41,76 @@ try:
         resolveDeepestExistingAncestor,  # type: ignore[import-not-found]
     )
 except ImportError:
-    import os as _os2
 
     def resolveDeepestExistingAncestor(p: str) -> str:  # type: ignore[no-redef]
-        return _os2.path.abspath(p)
+        return os.path.abspath(p)
 
 
 from filewright._metadata import ToolTag, tool_metadata
+
+from . import _io
+from ._io import (
+    AtomicTemp,
+    LineEndingStats,
+    TextStream,
+    atomic_write_bytes,
+    base_codec,
+    cap_bytes,
+    copy_streaming,
+    digest_bytes,
+    digest_file,
+    iter_lines,
+    normalized_chunks,
+    truncate_line_bytes,
+    write_all,
+)
+from ._locking import (  # noqa: F401 - legacy re-exports
+    LockError,
+    canonical_key,
+    path_lock,
+    path_locks,
+)
+
+# Legacy names retained for importers of the previous lock implementation.
+__all_locking__ = (path_lock, path_locks)
+
+
+class _BoundedLockCompatibilityAdapter:
+    """Expose the legacy ``_FileLock``/``_path_lock`` names over _locking.
+
+    Kept only so private-name users keep working; new code uses
+    :func:`filewright._locking.path_lock`.
+    """
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        raise TypeError("Use filewright._locking.path_lock instead")
+
+
+FileLock = _BoundedLockCompatibilityAdapter  # legacy private alias target
+
+
+def _file_lock_cm(path: str):  # legacy ``_FileLock`` semantics, now fail-fast
+    return path_lock(path)
+
+
+class _FileLockCompat:
+    def __init__(self, path: str):
+        self._cm = path_lock(path)
+
+    def __enter__(self):
+        self._cm.__enter__()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._cm.__exit__(*exc)
+
+
+_FileLock = _FileLockCompat
+
+
+def _path_lock(path: str):  # noqa: ANN202 - legacy helper returning the CM
+    return path_lock(path)
+
 
 # Device files that would hang or produce infinite output.
 # Checked by path string only — no I/O — so safe devices like /dev/null stay allowed.
@@ -161,34 +228,232 @@ class ApplyPatchResult(TypedDict, total=False):
     error: str
 
 
+_LITERAL_DIGEST_ERROR = "File changed since digest was issued; read it again"
+
+
+def _count_lines(chunks) -> int:  # type: ignore[no-untyped-def]
+    return sum(1 for _ in iter_lines(chunks))
+
+
+def _match_pieces(chunks, needle: str):
+    """Yield (text, matched) with the same non-overlapping semantics as str.replace.
+
+    Only the unconsumed suffix can cross a chunk boundary. In particular a
+    suffix belonging to an already emitted match must never be searched again.
+    """
+    if not needle:
+        # Empty text is allowed only for a unique batch update of an empty file.
+        yield "", True
+        for chunk in chunks:
+            yield chunk, False
+        return
+    tail = ""
+    keep = len(needle) - 1
+    for chunk in chunks:
+        text = tail + chunk
+        cursor = 0
+        while (idx := text.find(needle, cursor)) != -1:
+            if idx > cursor:
+                yield text[cursor:idx], False
+            yield needle, True
+            cursor = idx + len(needle)
+        boundary = max(cursor, len(text) - keep)
+        if boundary > cursor:
+            yield text[cursor:boundary], False
+        tail = text[boundary:]
+    if tail:
+        yield tail, False
+
+
+class _TextPass:
+    """Digest-validated, bounded-memory scan and atomic replacement."""
+
+    PREVIEW_CHARS = 32768
+
+    @staticmethod
+    def scan(
+        path: str,
+        old_n: str | None,
+        *,
+        need_match: bool,
+        start_line: int | None = None,
+    ) -> dict[str, Any]:
+        stats = LineEndingStats()
+        info: dict[str, Any] = {
+            "encoding": "utf-8",
+            "bom": b"",
+            "digest": None,
+            "eol": "\n",
+            "count": 0,
+            "first_pos": None,
+            "nearest_pos": None,
+            "preview": None,
+        }
+        preview = []
+        preview_size = 0
+        preview_complete = True
+        with TextStream(path) as stream:
+            info["encoding"] = stream.encoding
+            info["bom"] = stream.bom
+
+            def measured():
+                for raw in stream.chunks():
+                    stats.feed(raw)
+                    yield raw
+
+            def observed():
+                nonlocal preview_size, preview_complete
+                for piece in normalized_chunks(measured()):
+                    if preview_complete:
+                        preview_size += len(piece)
+                        if preview_size <= _TextPass.PREVIEW_CHARS:
+                            preview.append(piece)
+                        else:
+                            preview.clear()
+                            preview_complete = False
+                    yield piece
+
+            if need_match:
+                assert old_n is not None
+                pos = 0
+                line = 1
+                best_distance = None
+                for piece, match in _match_pieces(observed(), old_n):
+                    if match:
+                        info["count"] += 1
+                        if info["first_pos"] is None:
+                            info["first_pos"] = pos
+                        if start_line is not None:
+                            distance = abs(line - start_line)
+                            if best_distance is None or distance < best_distance:
+                                best_distance = distance
+                                info["nearest_pos"] = pos
+                    elif not old_n:
+                        info["count"] += len(piece)
+                    pos += len(piece)
+                    line += piece.count("\n")
+            else:
+                for _ in observed():
+                    pass
+            info["digest"] = stream.digest
+        info["eol"] = stats.dominant
+        if preview_complete:
+            info["preview"] = "".join(preview)
+        return info
+
+    @staticmethod
+    def transform(
+        path: str,
+        *,
+        encoding: str,
+        bom: bytes,
+        eol: str,
+        old_n: str,
+        new_n: str,
+        replace_pos: int | None,
+        expected_digest: str,
+        old_preview: str | None,
+    ) -> tuple[str, str]:
+        """Replace using the same matcher as scan; hash both streams.
+
+        Small edits retain an exact unified diff. Large files return an
+        explicit bounded change summary, not a misleading partial patch.
+        """
+        hasher = hashlib.sha256()
+        pos = 0
+        count = 0
+        first_line = None
+        line = 1
+        preview: list[str] = []
+        preview_size = 0
+        preview_complete = old_preview is not None
+        with AtomicTemp(path) as tmp, TextStream(path) as stream:
+            if bom:
+                hasher.update(bom)
+                tmp.write(bom)
+            for piece, match in _match_pieces(
+                normalized_chunks(stream.chunks()), old_n
+            ):
+                if match and (replace_pos is None or pos == replace_pos):
+                    out = new_n
+                    count += 1
+                    if first_line is None:
+                        first_line = line
+                else:
+                    out = piece
+                pos += len(piece)
+                line += piece.count("\n")
+                if preview_complete:
+                    preview_size += len(out)
+                    if preview_size <= _TextPass.PREVIEW_CHARS:
+                        preview.append(out)
+                    else:
+                        preview.clear()
+                        preview_complete = False
+                if eol == "\r\n":
+                    out = out.replace("\n", "\r\n")
+                raw = out.encode(base_codec(encoding))
+                hasher.update(raw)
+                tmp.write(raw)
+            if stream.digest != expected_digest or count == 0:
+                raise ValueError(_LITERAL_DIGEST_ERROR)
+            # A changed source between scans must not commit. Non-cooperating
+            # external writers can still race the final rename.
+            if preview_complete and old_preview is not None:
+                diff = FileOps._make_patch_diff(path, old_preview, "".join(preview))
+            else:
+                diff = (
+                    f"Updated {path}: {count} replacement(s), first at line {first_line}.\n"
+                    f"-{old_n[:200]}\n+{new_n[:200]}\n"
+                    "... [full diff omitted for large edit]"
+                )
+            # Close the read handle before os.replace (required on Windows).
+            stream.close()
+            tmp.commit()
+        return hasher.hexdigest(), diff
+
+
+def _guarded_path(path: str, *, must_not_be_symlink: bool = True) -> None:
+    if must_not_be_symlink:
+        FileOps._assert_not_symlink(path)
+    try:
+        assertNotProtected(
+            path if os.path.exists(path) else resolveDeepestExistingAncestor(path)
+        )
+    except PermissionError:
+        raise
+    except Exception:
+        pass
+
+
+def _require_digest(path: str, digest: str | None) -> None:
+    if digest is None:
+        raise ValueError(
+            f"digest is required for existing file: {path}. "
+            "Call read(path) first and pass the returned digest."
+        )
+
+
 class FileOps:
     """Core file operations with read/edit/write safety semantics."""
 
+    MAX_RESULT_BYTES = _io.MAX_RESULT_BYTES
+    MAX_LINE_BYTES = _io.MAX_LINE_BYTES
+
     # ======================
-    #  Internal Helpers
+    #  Internal Helpers (legacy names delegate to _io/_locking/FileReader)
     # ======================
 
     @staticmethod
     def _detect_encoding(raw: bytes) -> tuple[str, bytes]:
-        """Detect file encoding from BOM bytes.
-
-        Empty files default to ``utf-8`` (not ``ascii``) so writing emoji/CJK
-        into a newly created empty file does not corrupt.
-        """
-        if raw.startswith(b"\xef\xbb\xbf"):
-            return ("utf-8-sig", b"")
-        if raw.startswith(b"\xff\xfe"):
-            return ("utf-16-le", b"\xff\xfe")
-        if raw.startswith(b"\xfe\xff"):
-            return ("utf-16-be", b"\xfe\xff")
-        return ("utf-8", b"")
+        """Detect file encoding from BOM bytes (delegates to ``_io``)."""
+        return (
+            _io.detect_encoding(raw[:4]) if len(raw) >= 4 else _io.detect_encoding(raw)
+        )
 
     @staticmethod
     def _detect_line_ending(text: str) -> str:
-        """Detect dominant line ending in text."""
-        crlf_count = text.count("\r\n")
-        lf_count = text.count("\n") - crlf_count
-        return "\r\n" if crlf_count > lf_count else "\n"
+        return _io.detect_line_ending(text)
 
     @staticmethod
     def _real_path(path: str) -> str:
@@ -197,30 +462,36 @@ class FileOps:
 
     @staticmethod
     def _digest(raw: bytes) -> str:
-        """Return SHA-256 digest for file content."""
-        return hashlib.sha256(raw).hexdigest()
+        """Return SHA-256 digest for *raw* bytes."""
+        return digest_bytes(raw)
 
     @staticmethod
-    def _digest_file(path: str, buf_size: int = 65536) -> str:
-        """Return SHA-256 digest by streaming the file without loading it all into memory."""
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            while chunk := f.read(buf_size):
-                h.update(chunk)
-        return h.hexdigest()
+    def _digest_file(path: str, buf_size: int = _io.CHUNK_SIZE) -> str:
+        """Return SHA-256 digest by streaming the file."""
+        return digest_file(path, buf_size)
+
+    @staticmethod
+    def _file_sha256(path: str) -> str:
+        return digest_file(path)
+
+    @staticmethod
+    def _chunk_sha256(data: bytes) -> str:
+        return digest_bytes(data)
 
     @staticmethod
     def _read_raw(path: str) -> bytes:
-        """Read file as bytes."""
+        """Read a whole file. Legacy only; new code streams via ``_io``.
+
+        Retained for API compatibility.  Callers that need bounded memory
+        must use the streaming helpers in ``_io`` instead.
+        """
         with open(path, "rb") as f:
             return f.read()
 
     @staticmethod
     def _decode(raw: bytes) -> tuple[str, str, bytes]:
-        """Decode raw bytes preserving encoding metadata."""
-        encoding, bom = FileOps._detect_encoding(raw)
-        text = raw[len(bom) :].decode(encoding) if bom else raw.decode(encoding)
-        return text, encoding, bom
+        """Decode raw bytes preserving encoding metadata (legacy helper)."""
+        return _io.decode_bytes(raw)
 
     @staticmethod
     def _is_blocked_device(path: str) -> bool:
@@ -241,13 +512,7 @@ class FileOps:
 
     @staticmethod
     def _safe_resolve(path: str) -> tuple[str, bool, bool]:
-        """Resolve path safely, handling UNC/FIFO/device edge cases.
-
-        Returns ``(resolved_path, is_symlink, is_canonical)``.
-        - UNC paths (``//`` / ``\\\\``) short-circuit before any I/O.
-        - FIFOs / sockets / char/block devices short-circuit.
-        - Otherwise ``lstat`` then ``realpath``; on failure returns original.
-        """
+        """Resolve path safely, handling UNC/FIFO/device edge cases."""
         if path.startswith("//") or path.startswith("\\\\"):
             return (path, False, False)
         try:
@@ -269,8 +534,8 @@ class FileOps:
     def _read_with_metadata(path: str) -> dict:
         """Single-I/O read returning encoding/BOM/line-ending/content/raw.
 
-        Single-I/O read: one ``read`` yields all
-        derived fields. Empty files map to ``utf-8`` (empty->utf8 fallback).
+        Legacy compatibility: unlike the streaming readers this retains the
+        whole file, exactly as the original implementation did.
         """
         raw = FileOps._read_raw(path)
         if len(raw) == 0:
@@ -301,16 +566,11 @@ class FileOps:
     @staticmethod
     def _assert_not_symlink(path: str) -> None:
         """Reject writes through symlinks (leaf + parent components)."""
-        # Leaf check: reject if the path itself is a symlink.
         if os.path.islink(path):
             raise ValueError(
                 f"Refusing to write through symlink: {path}. "
                 "Resolve the symlink and pass the real target path explicitly."
             )
-        # Parent-directory check: walk up to catch a/b/c where ``a`` is a symlink.
-        # Only checks components that actually exist on disk; nonexistent parents
-        # (new file in new dir) are skipped — they will be mkdir'd by the caller
-        # or fail naturally on write.
         parent = os.path.dirname(os.path.abspath(path))
         cur = parent
         while True:
@@ -322,20 +582,7 @@ class FileOps:
             nxt = os.path.dirname(cur)
             if nxt == cur:
                 break
-            # Stop once we leave the parent chain — no need to walk to "/"
-            # if parent itself is shallow.
-            if len(cur) < len(parent) and cur == os.path.dirname(parent):
-                # already checked all ancestors of parent; can stop at filesystem root below
-                pass
             cur = nxt
-            if cur == os.path.dirname(cur):
-                # reached filesystem root
-                if os.path.islink(cur):
-                    raise ValueError(
-                        f"Refusing to write through symlink: {cur}. "
-                        "Resolve the symlink and pass the real target path explicitly."
-                    )
-                break
 
     @staticmethod
     def _assert_digest(path: str, digest: str | None, raw: bytes) -> None:
@@ -346,87 +593,142 @@ class FileOps:
                 "Call read(path) first and pass the returned digest."
             )
         if digest != FileOps._digest(raw):
-            raise ValueError("File changed since digest was issued; read it again")
+            raise ValueError(_LITERAL_DIGEST_ERROR)
+
+    @staticmethod
+    def _assert_digest_current(path: str, digest: str) -> None:
+        if digest != digest_file(path):
+            raise ValueError(_LITERAL_DIGEST_ERROR)
+
+    # ---- Bounded output helpers (delegate to _io) ----
+
+    @staticmethod
+    def _truncate_line_bytes(line: str, cap: int | None = None) -> str:
+        return truncate_line_bytes(line, cap or FileOps.MAX_LINE_BYTES)
+
+    @staticmethod
+    def _cap_bytes(text: str, cap: int | None = None) -> str:
+        return cap_bytes(text, cap or FileOps.MAX_RESULT_BYTES)
+
+    DIFF_CAP = 4000
+    _TRUNCATE_MARKER = "\n... [diff truncated, showing first {cap} chars] ..."
+
+    @staticmethod
+    def _cap_diff(diff: str, cap: int = DIFF_CAP) -> str:
+        if len(diff) <= cap:
+            return diff
+        return diff[:cap] + FileOps._TRUNCATE_MARKER.format(cap=cap)
+
+    @staticmethod
+    def _make_patch_diff(path: str, old: str, new: str) -> str:
+        """Bounded unified diff for small in-memory texts (legacy helper)."""
+        if max(len(old), len(new)) > _TextPass.PREVIEW_CHARS:
+            return cap_bytes(
+                f"--- a/{path}\n+++ b/{path}\n... [diff truncated: large file]"
+            )
+        old_lines = old.splitlines()
+        new_lines = new.splitlines()
+        if max(len(old_lines), len(new_lines)) > 512:
+            return f"--- a/{path}\n+++ b/{path}\n... [diff truncated: large file]"
+        import difflib
+
+        raw = "\n".join(
+            difflib.unified_diff(
+                old_lines,
+                new_lines,
+                fromfile=f"a/{path}",
+                tofile=f"b/{path}",
+                lineterm="",
+            )
+        )
+        return FileOps._cap_diff(raw) if len(raw) > FileOps.DIFF_CAP else raw
+
+    @staticmethod
+    def _make_diff(ours: str, theirs: str) -> str:
+        """Generate unified diff text between two strings (bounded)."""
+        import difflib
+
+        return cap_bytes(
+            "\n".join(
+                difflib.unified_diff(
+                    ours.splitlines()[:512], theirs.splitlines()[:512], lineterm=""
+                )
+            )
+        )
+
+    @staticmethod
+    def _make_git_conflict(ours: str, theirs: str) -> str:
+        """Generate git merge conflict marker text between two strings."""
+        return f"<<<<<<< HEAD\n{ours}\n=======\n{theirs}\n>>>>>>> incoming\n"
+
+    # ======================
+    #  Atomic commit primitives (legacy names)
+    # ======================
 
     @staticmethod
     def _atomic_write(path: str, data: bytes) -> None:
-        """Write *data* to *path* atomically, cross-platform.
+        """Atomically replace *path* with *data*; raises on failure (no fallback)."""
+        atomic_write_bytes(path, data)
 
-        - Temp file is created in the same directory as *path* (same filesystem → atomic rename).
-        - Name is randomised (pid + uuid) to avoid TOCTOU / predictable-name attacks.
-        - Original permission bits are preserved when the target already exists.
-        - Falls back to a direct (non-atomic) write if the atomic path fails
-          (e.g. cross-device rename on some mounts).
-        - Works on Linux, macOS, and Windows (``os.replace`` overwrites atomically on all three;
-          ``chmod`` is best-effort on Windows where it only affects the read-only flag).
+    @staticmethod
+    def _atomic_write_guarded(
+        path: str, data: bytes, expected_digest: str | None = None
+    ) -> None:
+        """Atomic write with digest re-check and commit in one critical section."""
+        with path_lock(path):
+            if expected_digest is not None and os.path.exists(path):
+                FileOps._assert_digest_current(path, expected_digest)
+            atomic_write_bytes(path, data)
+
+    @staticmethod
+    def _streaming_replace(
+        path: str,
+        old_str: str,
+        new_str: str,
+        digest: str,
+        replace_all: bool = False,
+        start_line: int | None = None,
+    ) -> tuple[str, str]:
+        """Streaming edit: two bounded-memory passes under one lock.
+
+        Pass 1 hashes the file for digest validation and locates the match
+        (count plus the position nearest ``start_line``). Pass 2 streams the
+        replacement into an ``AtomicTemp`` while hashing the output. Diff
+        construction is limited to small previews.
+        Returns ``(diff, new_digest)``.
         """
-        abs_path = os.path.abspath(path)
-        parent = os.path.dirname(abs_path) or "."
-
-        # Preserve permission bits if target exists (best-effort on Windows).
-        orig_mode: int | None = None
-        target_existed = os.path.exists(abs_path)
-        if target_existed:
-            with contextlib.suppress(OSError):
-                orig_mode = stat.S_IMODE(os.stat(abs_path).st_mode)
-
-        # Ensure parent directory exists.
-        if parent and not os.path.exists(parent):
-            os.makedirs(parent, exist_ok=True)
-
-        tmp_path: str | None = None
-        try:
-            # Use a randomised name in the same directory.  ``delete=False`` so
-            # we control the lifecycle; ``os.replace`` needs the file closed
-            # first on Windows.
-            fd, tmp_path = tempfile.mkstemp(
-                prefix=f".{Path(abs_path).name}.tmp.{os.getpid()}.",
-                suffix=f".{uuid.uuid4().hex[:8]}",
-                dir=parent,
+        old_n = old_str.replace("\r\n", "\n")
+        new_n = new_str.replace("\r\n", "\n")
+        _require_digest(path, digest)
+        with path_locks(path):
+            scan = _TextPass.scan(path, old_n, need_match=True, start_line=start_line)
+            if scan["digest"] != digest:
+                raise ValueError(_LITERAL_DIGEST_ERROR)
+            count = scan["count"]
+            if count == 0:
+                raise ValueError("old_string not found in file")
+            if count == 1:
+                replace_pos: int | None = scan["first_pos"]
+            elif replace_all:
+                replace_pos = None
+            elif start_line is not None:
+                replace_pos = scan["nearest_pos"]
+            else:
+                raise ValueError(
+                    f"old_string found {count} times; use replace_all or start_line"
+                )
+            new_digest, diff = _TextPass.transform(
+                path,
+                encoding=scan["encoding"],
+                bom=scan["bom"],
+                eol=scan["eol"],
+                old_n=old_n,
+                new_n=new_n,
+                replace_pos=replace_pos,
+                expected_digest=digest,
+                old_preview=scan["preview"],
             )
-            try:
-                if orig_mode is not None:
-                    with contextlib.suppress(AttributeError, OSError, PermissionError):
-                        os.fchmod(fd, orig_mode)  # noqa: SIM105 — suppress is clearer but this branch needs explicit comment
-                os.write(fd, data)
-                with contextlib.suppress(OSError):
-                    os.fsync(fd)
-            finally:
-                os.close(fd)
-
-            # Apply chmod after close for platforms where fchmod was unavailable.
-            if orig_mode is not None:
-                with contextlib.suppress(OSError):
-                    os.chmod(tmp_path, orig_mode)
-
-            # Atomic replace — overwrites on POSIX and Windows alike.
-            os.replace(tmp_path, abs_path)
-            tmp_path = None  # successfully moved; don't unlink
-
-        except OSError:
-            # Clean up temp file if we created one.
-            if tmp_path is not None:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
-            # Fallback: direct write (non-atomic but best we can do).
-            try:
-                with open(abs_path, "wb") as f:
-                    f.write(data)
-                    try:
-                        f.flush()
-                        os.fsync(f.fileno())
-                    except OSError:
-                        pass
-                if orig_mode is not None:
-                    with contextlib.suppress(OSError):
-                        os.chmod(abs_path, orig_mode)
-            except OSError:
-                raise
-
-        finally:
-            if tmp_path is not None:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
+            return FileOps._cap_diff(diff), new_digest
 
     # ======================
     #  Public Tools
@@ -461,74 +763,61 @@ class FileOps:
     ) -> ReadResult:
         """Read a text file and return its digest for safe edits/writes.
 
-        Use this before ``edit``/``write``; for plain viewing prefer
-        ``FileReader.read`` (line numbers, paging).
-
-        Symlinks are allowed for reading. Writes through symlinks are rejected,
-        so callers should pass ``real_path`` to ``edit`` or ``write`` when
-        ``is_symlink`` is true.
+        Delegates to ``FileReader.read_text_window`` so legacy and facade
+        reads share one streaming implementation.  Without ``offset``/
+        ``limit`` the whole file is returned but byte assembly stops at
+        ``MAX_RESULT_BYTES``; the digest always covers the entire file.
 
         Args:
             path: File path to read.
             digest_only: If True, return only metadata (digest, is_symlink,
-                real_path) without file content. Useful when the caller only
-                needs the digest for a subsequent edit or write.
+                real_path) without file content.
             offset: 1-indexed start line. ``content`` then contains only the
-                requested slice; ``digest`` and ``real_path`` still reflect the
-                full file.
+                requested slice; ``digest`` and ``real_path`` still reflect
+                the full file.
             limit: Max lines to return, counted from ``offset`` (or line 1).
 
         Returns:
             Dict with ``digest``, ``is_symlink``, ``real_path``, and
             (unless ``digest_only``) ``content``.
         """
-        # Guards: blocked devices (no I/O) and binary extensions (allowlist bypass).
+        from filewright.file_reader import FileReader, check_readable_file
+
         if FileOps._is_blocked_device(path):
             raise ValueError(
                 f"Refusing to read blocked device file: {path}. "
                 "This device would block or produce infinite output."
             )
-        # For FileOps.read (raw content path), only warn via binary check when
-        # the caller hasn't explicitly asked for a binary-capable reader.
-        # Keep behaviour non-breaking: raise only if extension is binary.
         if FileOps._is_binary_path(path):
             ext = Path(path).suffix.lower()
             raise ValueError(
                 f"Refusing to read binary file: {path} ({ext}). "
                 "Use FileReader.read_image / read_pdf / read_notebook for those formats."
             )
-        # Keys ordered so metadata serializes before content — if MCP
-        # transport truncates large responses, digest/symlink info survives.
         if digest_only:
+            check_readable_file(path)
             return ReadResult(
-                digest=FileOps._digest_file(path),
+                digest=digest_file(path),
                 is_symlink=os.path.islink(path),
                 real_path=FileOps._real_path(path),
             )
-        raw = FileOps._read_raw(path)
-        # Use single-I/O helper so empty file -> utf-8 and line endings are consistent.
-        if len(raw) == 0:
-            text = ""
-        else:
-            text, _encoding, _bom = FileOps._decode(raw)
-        # In-range slicing (agent-friendly): offset/limit operate on lines.
+        window = FileReader.read_text_window(
+            path,
+            1 if offset is None else offset,
+            limit if limit is not None else 2**63 - 1,
+            line_numbers=False,
+        )
+        content = window["content"]
         if offset is not None or limit is not None:
-            if offset is not None and offset < 1:
-                raise ValueError("offset must be >= 1")
-            if limit is not None and limit < 1:
-                raise ValueError("limit must be >= 1")
-            all_lines = text.splitlines()
-            start = (offset or 1) - 1
-            if limit is not None:
-                end = min(start + limit, len(all_lines))
-            else:
-                end = len(all_lines)
-            text = "\n".join(all_lines[start:end])
+            # Legacy FileOps.read normalised EOLs and re-joined the slice,
+            # dropping the trailing newline; preserve that exact behaviour.
+            content = content.replace("\r\n", "\n")
+            content = "\n".join(content.splitlines())
         return ReadResult(
-            digest=FileOps._digest(raw),
+            digest=window["digest"],
             is_symlink=os.path.islink(path),
             real_path=FileOps._real_path(path),
-            content=text,
+            content=content,
         )
 
     @staticmethod
@@ -575,78 +864,11 @@ class FileOps:
             raise ValueError("old_string must not be empty")
         if old_string == new_string:
             raise ValueError("old_string and new_string are identical")
-        FileOps._assert_not_symlink(path)
-        # Protected-root + nonexistent-target hardening (no-op if guards not available)
-        try:
-            assertNotProtected(
-                path
-                if __import__("os").path.exists(path)
-                else resolveDeepestExistingAncestor(path)
-            )
-        except PermissionError:
-            raise
-        except Exception:
-            pass
-
-        raw = FileOps._read_raw(path)
-        FileOps._assert_digest(path, digest, raw)
-
-        # Single-I/O path: decode + line-ending in one place; empty file -> utf-8.
-        if len(raw) == 0:
-            text, encoding, bom, line_ending, content = "", "utf-8", b"", "\n", ""
-        else:
-            text, encoding, bom = FileOps._decode(raw)
-            line_ending = FileOps._detect_line_ending(text)
-            content = text.replace("\r\n", "\n")
-        old_str = old_string.replace("\r\n", "\n")
-        new_str = new_string.replace("\r\n", "\n")
-
-        positions: list[int] = []
-        start = 0
-        while True:
-            idx = content.find(old_str, start)
-            if idx == -1:
-                break
-            positions.append(idx)
-            start = idx + len(old_str)
-
-        n = len(positions)
-        if n == 0:
-            raise ValueError("old_string not found in file")
-
-        if n == 1:
-            pos = positions[0]
-            new_content = content[:pos] + new_str + content[pos + len(old_str) :]
-        elif replace_all:
-            new_content = content.replace(old_str, new_str)
-        elif start_line is not None:
-
-            def _pos_to_line(pos: int) -> int:
-                return content[:pos].count("\n") + 1
-
-            match_lines = [(pos, _pos_to_line(pos)) for pos in positions]
-            closest = min(match_lines, key=lambda x: abs(x[1] - start_line))
-            pos = closest[0]
-            new_content = content[:pos] + new_str + content[pos + len(old_str) :]
-        else:
-            raise ValueError(
-                f"old_string found {n} times in file. Use replace_all=True to "
-                f"replace all occurrences, or provide start_line to disambiguate."
-            )
-
-        diff_output = "\n".join(
-            difflib.unified_diff(
-                content.splitlines(), new_content.splitlines(), lineterm=""
-            )
+        _guarded_path(path)
+        diff_output, new_digest = FileOps._streaming_replace(
+            path, old_string, new_string, digest, replace_all, start_line
         )
-
-        if line_ending == "\r\n":
-            new_content = new_content.replace("\n", "\r\n")
-
-        encoded = bom + new_content.encode(encoding)
-        FileOps._atomic_write(path, encoded)
-
-        return EditResult(diff=diff_output, digest=FileOps._digest(encoded))
+        return EditResult(diff=diff_output, digest=new_digest)
 
     @staticmethod
     @tool_metadata(
@@ -676,52 +898,58 @@ class FileOps:
         created without a digest.  ``mode=\"append\"`` appends content without
         requiring the caller to provide the full original file content.
 
-        Args:
-            path: Destination file path.
-            content: Content to write or append.
-            digest: Required when the file already exists.
-            mode: ``\"overwrite\"`` or ``\"append\"``.
-
-        Returns:
-            Dict with updated ``digest``.
+        Digest validation, encoding sniffing, and the atomic commit all run
+        inside one per-path critical section.
         """
         if mode not in {"overwrite", "append"}:
             raise ValueError('mode must be "overwrite" or "append"')
-        FileOps._assert_not_symlink(path)
-        try:
-            assertNotProtected(
-                path if os.path.exists(path) else resolveDeepestExistingAncestor(path)
-            )
-        except PermissionError:
-            raise
-        except Exception:
-            pass
-
-        existing = b""
-        if os.path.exists(path):
-            existing = FileOps._read_raw(path)
-            FileOps._assert_digest(path, digest, existing)
-
-        if mode == "append" and existing:
-            existing_text, encoding, bom = FileOps._decode(existing)
-            raw = bom + (existing_text + content).encode(encoding)
-        elif existing:
-            # Overwrite existing file: preserve original encoding instead of
-            # silently converting to utf-8 (e.g. utf-16 files would corrupt).
-            # Normalise CRLF the same way ``edit`` does.
-            _existing_text, encoding, bom = FileOps._decode(existing)
-            # Detect dominant line ending of the existing file to preserve it.
-            line_ending = FileOps._detect_line_ending(_existing_text)
-            normalised = content.replace("\r\n", "\n")
-            if line_ending == "\r\n":
-                normalised = normalised.replace("\n", "\r\n")
-            raw = bom + normalised.encode(encoding)
-        else:
-            raw = content.encode("utf-8")
-
-        FileOps._atomic_write(path, raw)
-
-        return WriteResult(digest=FileOps._digest(raw))
+        _guarded_path(path)
+        normalised = content.replace("\r\n", "\n")
+        with path_locks(path):
+            exists = os.path.exists(path)
+            if digest is not None and not exists:
+                raise ValueError(_LITERAL_DIGEST_ERROR)
+            if exists:
+                _require_digest(path, digest)
+                scan = _TextPass.scan(path, None, need_match=False)
+                if scan["digest"] != digest:
+                    raise ValueError(_LITERAL_DIGEST_ERROR)
+                encoding = scan["encoding"]
+                bom = scan["bom"]
+                eol = scan["eol"]
+            else:
+                encoding, bom, eol = "utf-8", b"", "\n"
+            hasher = hashlib.sha256()
+            with AtomicTemp(path) as tmp:
+                if exists and mode == "append":
+                    # Copy existing bytes verbatim (no decode round-trip).
+                    with open(path, "rb", buffering=0) as fin:
+                        while chunk := fin.read(_io.CHUNK_SIZE):
+                            hasher.update(chunk)
+                            tmp.write(chunk)
+                    if hasher.hexdigest() != digest:
+                        raise ValueError(_LITERAL_DIGEST_ERROR)
+                    raw_tail = content.encode(base_codec(encoding))
+                    hasher.update(raw_tail)
+                    tmp.write(raw_tail)
+                else:
+                    if bom:
+                        hasher.update(bom)
+                        tmp.write(bom)
+                    body = (
+                        content
+                        if not exists or os.stat(path).st_size == 0
+                        else (
+                            normalised.replace("\n", "\r\n")
+                            if eol == "\r\n"
+                            else normalised
+                        )
+                    )
+                    raw_body = body.encode(base_codec(encoding))
+                    hasher.update(raw_body)
+                    tmp.write(raw_body)
+                tmp.commit()
+            return WriteResult(digest=hasher.hexdigest())
 
     _CHUNKED_ALLOWLISTS: dict[str, frozenset[str]] = {
         "stat": frozenset({"path"}),
@@ -734,44 +962,13 @@ class FileOps:
     }
 
     @staticmethod
-    def _check_chunked_kwargs(action: str, kwargs: dict) -> None:  # type: ignore[no-untyped-def]
+    def _check_chunked_kwargs(action: str, kwargs: dict) -> None:
         allowed = FileOps._CHUNKED_ALLOWLISTS[action]
         extra = set(kwargs) - allowed
         if extra:
             raise ValueError(f"{action}: unexpected arguments: {sorted(extra)}")
 
-    @staticmethod
-    def _chunk_sha256(data: bytes) -> str:
-        return hashlib.sha256(data).hexdigest()
-
-    @staticmethod
-    def _file_sha256(path: str) -> str:  # type: ignore[no-untyped-def]
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                h.update(chunk)
-        return h.hexdigest()
-
-    DIFF_CAP = 4000
-    _TRUNCATE_MARKER = "\n... [diff truncated, showing first {cap} chars] ..."
-
-    @staticmethod
-    def _cap_diff(diff: str, cap: int = DIFF_CAP) -> str:  # type: ignore[no-untyped-def]
-        if len(diff) <= cap:
-            return diff
-        return diff[:cap] + FileOps._TRUNCATE_MARKER.format(cap=cap)
-
-    @staticmethod
-    def _make_patch_diff(path: str, old: str, new: str) -> str:
-        return "\n".join(
-            difflib.unified_diff(
-                old.splitlines(),
-                new.splitlines(),
-                fromfile=f"a/{path}",
-                tofile=f"b/{path}",
-                lineterm="",
-            )
-        )
+    # ---- Batch patch: each item is its own locked transaction ----
 
     @staticmethod
     @tool_metadata(
@@ -788,20 +985,8 @@ class FileOps:
         Each edit is applied independently (each file write is atomic), in
         order. A failing edit is reported in ``results`` with status
         ``error`` and does not roll back or stop the others, so always
-        check every entry in ``results``.
-
-        Args:
-            edits: List of edit dicts, each with:
-                - path: target file path (required).
-                - action: one of ``add`` | ``update`` | ``delete`` | ``move``.
-                - old_string: expected substring for ``update`` (optional).
-                - new_string: replacement / new content for ``add``/``update``.
-                - move_path: destination for ``move``.
-                - digest: SHA-256 digest for existing-file guard.
-
-        Returns:
-            Dict with ``results`` (per-file status) and combined ``diff``
-            string capped at ~4000 chars with a truncate marker.
+        check every entry in ``results``.  Every item validates its digest
+        and commits inside the same per-path critical section.
         """
         if not isinstance(edits, list):
             raise ValueError("edits must be a list")
@@ -835,26 +1020,21 @@ class FileOps:
                 )
                 continue
             try:
-                # Hardening: protected roots + deepest-existing-ancestor resolution for missing targets
-                # For missing paths, check the resolved deepest ancestor against protected roots
                 check_path = (
                     resolveDeepestExistingAncestor(path)
                     if not os.path.exists(path)
                     else os.path.realpath(path)
-                    if os.path.exists(path)
-                    else path
                 )
-                # Use both raw and resolved for guard (belt and suspenders)
                 assertNotProtected(path)
                 enforcePolicy(path, operation="write")
                 if check_path != path:
-                    assertNotProtected(check_path)
+                    assertNotProtected(check_path)  # noqa: SIM102
                 if action == "move" and move_path:
                     assertNotProtected(move_path)
                     enforcePolicy(move_path, operation="move")
-                    if not os.path.exists(move_path):
+                    if not os.path.exists(move_path):  # noqa: SIM102
                         assertNotProtected(resolveDeepestExistingAncestor(move_path))
-                # Dispatch
+
                 if action == "add":
                     if new_string is None:
                         results.append(
@@ -867,31 +1047,34 @@ class FileOps:
                         )
                         continue
                     FileOps._assert_not_symlink(path)
-                    if os.path.exists(path):
-                        if digest is not None:
-                            raw = FileOps._read_raw(path)
-                            FileOps._assert_digest(path, digest, raw)
-                        else:
-                            results.append(
-                                {
-                                    "path": path,
-                                    "action": action,
-                                    "status": "error",
-                                    "error": f"file already exists: {path}",
-                                }
-                            )
-                            continue
-                    raw_new = new_string.encode("utf-8")
-                    FileOps._atomic_write(path, raw_new)
+                    with path_locks(path):
+                        exists = os.path.exists(path)
+                        if exists:
+                            if digest is not None:
+                                if digest != digest_file(path):
+                                    raise ValueError(_LITERAL_DIGEST_ERROR)
+                            else:
+                                results.append(
+                                    {
+                                        "path": path,
+                                        "action": action,
+                                        "status": "error",
+                                        "error": f"file already exists: {path}",
+                                    }
+                                )
+                                continue
+                        data = new_string.encode("utf-8")
+                        atomic_write_bytes(path, data)
                     diff_parts.append(FileOps._make_patch_diff(path, "", new_string))
                     results.append(
                         {
                             "path": path,
                             "action": action,
                             "status": "ok",
-                            "digest": FileOps._digest(raw_new),
+                            "digest": digest_bytes(data),
                         }
                     )
+
                 elif action == "update":
                     if not os.path.exists(path):
                         results.append(
@@ -905,73 +1088,100 @@ class FileOps:
                         continue
                     if os.path.islink(path):
                         FileOps._assert_not_symlink(path)
-                    raw = FileOps._read_raw(path)
-                    if digest is not None:
-                        FileOps._assert_digest(path, digest, raw)
-                    if len(raw) == 0:
-                        _text, encoding, bom, line_ending, content = (
-                            "",
-                            "utf-8",
-                            b"",
-                            "\n",
-                            "",
+                    with path_locks(path):
+                        scan = _TextPass.scan(
+                            path,
+                            old_string.replace("\r\n", "\n")
+                            if old_string is not None
+                            else None,
+                            need_match=old_string is not None
+                            and new_string is not None,
                         )
-                    else:
-                        _text, encoding, bom = FileOps._decode(raw)
-                        line_ending = FileOps._detect_line_ending(_text)
-                        content = _text.replace("\r\n", "\n")
-                    if old_string is not None and new_string is not None:
-                        old_norm = old_string.replace("\r\n", "\n")
-                        new_norm = new_string.replace("\r\n", "\n")
-                        if old_norm not in content:
+                        if digest is not None and scan["digest"] != digest:
+                            raise ValueError(_LITERAL_DIGEST_ERROR)
+                        encoding = scan["encoding"]
+                        bom = scan["bom"]
+                        eol = scan["eol"]
+                        if old_string is not None and new_string is not None:
+                            old_n = old_string.replace("\r\n", "\n")
+                            new_n = new_string.replace("\r\n", "\n")
+                            if scan["count"] == 0:
+                                results.append(
+                                    {
+                                        "path": path,
+                                        "action": action,
+                                        "status": "error",
+                                        "error": "old_string not found in file",
+                                    }
+                                )
+                                continue
+                            if scan["count"] > 1:
+                                results.append(
+                                    {
+                                        "path": path,
+                                        "action": action,
+                                        "status": "error",
+                                        "error": f"old_string found {scan['count']} times; provide more context",
+                                    }
+                                )
+                                continue
+                            new_digest, diff = _TextPass.transform(
+                                path,
+                                encoding=encoding,
+                                bom=bom,
+                                eol=eol,
+                                old_n=old_n,
+                                new_n=new_n,
+                                replace_pos=scan["first_pos"],
+                                expected_digest=scan["digest"],
+                                old_preview=scan["preview"],
+                            )
+                        elif new_string is not None:
+                            # Full-content update: stream a fresh atomic file
+                            # built from the replacement text only.
+                            body = new_string.replace("\r\n", "\n")
+                            hasher = hashlib.sha256()
+                            with AtomicTemp(path) as tmp:
+                                if bom:
+                                    hasher.update(bom)
+                                    tmp.write(bom)
+                                raw_body = (
+                                    body.replace("\n", "\r\n").encode(
+                                        base_codec(encoding)
+                                    )
+                                    if eol == "\r\n"
+                                    else body.encode(base_codec(encoding))
+                                )
+                                hasher.update(raw_body)
+                                tmp.write(raw_body)
+                                tmp.commit()
+                            new_digest = hasher.hexdigest()
+                            diff = (
+                                FileOps._make_patch_diff(path, scan["preview"], body)
+                                if scan["preview"] is not None
+                                and len(body) <= _TextPass.PREVIEW_CHARS
+                                else f"Updated {path}: ... [full diff omitted for large edit]"
+                            )
+                        else:
                             results.append(
                                 {
                                     "path": path,
                                     "action": action,
                                     "status": "error",
-                                    "error": "old_string not found in file",
+                                    "error": "new_string required for update",
                                 }
                             )
                             continue
-                        count = content.count(old_norm)
-                        if count > 1:
-                            results.append(
-                                {
-                                    "path": path,
-                                    "action": action,
-                                    "status": "error",
-                                    "error": f"old_string found {count} times; provide more context",
-                                }
-                            )
-                            continue
-                        new_content = content.replace(old_norm, new_norm, 1)
-                    elif new_string is not None:
-                        new_content = new_string.replace("\r\n", "\n")
-                    else:
-                        results.append(
-                            {
-                                "path": path,
-                                "action": action,
-                                "status": "error",
-                                "error": "new_string required for update",
-                            }
-                        )
-                        continue
-                    diff_parts.append(
-                        FileOps._make_patch_diff(path, content, new_content)
-                    )
-                    if line_ending == "\r\n":
-                        new_content = new_content.replace("\n", "\r\n")
-                    encoded = bom + new_content.encode(encoding)
-                    FileOps._atomic_write(path, encoded)
+                    diff_parts.append(diff)
                     results.append(
                         {
                             "path": path,
                             "action": action,
                             "status": "ok",
-                            "digest": FileOps._digest(encoded),
+                            "digest": new_digest,
                         }
                     )
+
                 elif action == "delete":
                     if not os.path.exists(path):
                         results.append(
@@ -985,17 +1195,27 @@ class FileOps:
                         continue
                     if os.path.islink(path):
                         FileOps._assert_not_symlink(path)
-                    raw = FileOps._read_raw(path)
-                    if digest is not None:
-                        FileOps._assert_digest(path, digest, raw)
-                    try:
-                        t2, _, _ = FileOps._decode(raw)
-                        content2 = t2.replace("\r\n", "\n")
-                    except Exception:
-                        content2 = ""
-                    diff_parts.append(FileOps._make_patch_diff(path, content2, ""))
-                    os.unlink(path)
+                    with path_locks(path):
+                        # Digest checked and unlink in the same critical section.
+                        if digest is not None and digest != digest_file(path):
+                            raise ValueError(_LITERAL_DIGEST_ERROR)
+                        total_lines = 0
+                        try:
+                            with TextStream(path) as ts:
+                                total_lines = _count_lines(
+                                    normalized_chunks(ts.chunks(16384))
+                                )
+                        except Exception:
+                            total_lines = 0
+                        os.unlink(path)
+                    diff_parts.append(
+                        cap_bytes(
+                            f"--- a/{path}\n+++ b/{path}\n"
+                            f"@@ -1,{total_lines} +0,0 @@\n... [file deleted]"
+                        )
+                    )
                     results.append({"path": path, "action": action, "status": "ok"})
+
                 elif action == "move":
                     if not move_path:
                         results.append(
@@ -1019,14 +1239,20 @@ class FileOps:
                         continue
                     FileOps._assert_not_symlink(path)
                     FileOps._assert_not_symlink(move_path)
-                    raw = FileOps._read_raw(path)
-                    if digest is not None:
-                        FileOps._assert_digest(path, digest, raw)
-                    parent = os.path.dirname(os.path.abspath(move_path))
-                    if parent and not os.path.exists(parent):
-                        os.makedirs(parent, exist_ok=True)
-                    FileOps._atomic_write(move_path, raw)
-                    os.unlink(path)
+                    with path_locks(path, move_path):
+                        if canonical_key(path) == canonical_key(move_path) or (
+                            os.path.exists(move_path)
+                            and os.path.samefile(path, move_path)
+                        ):
+                            raise ValueError("source and destination are the same file")
+                        if os.path.isdir(move_path):
+                            raise IsADirectoryError(move_path)
+                        if digest is not None and digest != digest_file(path):
+                            raise ValueError(_LITERAL_DIGEST_ERROR)
+                        parent = os.path.dirname(os.path.abspath(move_path))
+                        if parent and not os.path.exists(parent):
+                            os.makedirs(parent, exist_ok=True)
+                        shutil.move(path, move_path)
                     diff_parts.append(f"rename from {path}\nrename to {move_path}")
                     results.append(
                         {
@@ -1036,6 +1262,25 @@ class FileOps:
                             "move_path": move_path,
                         }
                     )
+            except ValueError as exc:
+                if str(exc) == _LITERAL_DIGEST_ERROR:
+                    results.append(
+                        {
+                            "path": path,
+                            "action": action,
+                            "status": "error",
+                            "error": str(exc),
+                        }
+                    )
+                    continue
+                results.append(
+                    {
+                        "path": path,
+                        "action": action,
+                        "status": "error",
+                        "error": str(exc),
+                    }
+                )
             except Exception as exc:  # noqa: BLE001
                 results.append(
                     {
@@ -1053,15 +1298,7 @@ class FileOps:
     @staticmethod
     @tool_metadata(tags={ToolTag.FILE_SYSTEM, ToolTag.READ_ONLY}, defer=True)  # type: ignore[misc]
     def stat(path: str, **kwargs: Any) -> dict[str, Any]:
-        """Return size, mtime, sha256 and is_file/is_dir for *path*.
-
-        Use before ``read_chunk``/``write_chunk`` transfers to learn the size
-        and verify integrity. Hashes the whole file; for text editing use
-        ``read`` instead.
-
-        Args:
-            path: File path.
-        """
+        """Return size, mtime, sha256 and is_file/is_dir for *path*."""
         FileOps._check_chunked_kwargs("stat", {"path": path, **kwargs})
         p = Path(path)
         st = p.stat()
@@ -1069,7 +1306,7 @@ class FileOps:
             "path": str(p),
             "size": st.st_size,
             "mtime": st.st_mtime,
-            "sha256": FileOps._file_sha256(p),
+            "sha256": digest_file(p),
             "is_file": p.is_file(),
             "is_dir": p.is_dir(),
         }
@@ -1079,38 +1316,33 @@ class FileOps:
     def read_chunk(
         path: str, offset: int, length: int, **kwargs: Any
     ) -> dict[str, Any]:
-        """Read up to *length* raw bytes at *offset*; return base64 + sha256.
-
-        For binary or large-file transfer; length is clamped at EOF, so
-        compare the returned ``length`` to detect the end. For text use
-        ``read``.
-
-        Args:
-            path: File path.
-            offset: Byte offset (>=0).
-            length: Bytes to read (>0).
-        """
+        """Read up to *length* raw bytes at *offset*; return base64 + sha256."""
         FileOps._check_chunked_kwargs(
             "read_chunk", {"path": path, "offset": offset, "length": length, **kwargs}
         )
         if offset < 0 or length <= 0:
             raise ValueError("offset must be >=0 and length must be >0")
+        max_chunk = _io.CHUNK_SIZE * 16
+        length = min(length, max_chunk)
         p = Path(path)
         size = p.stat().st_size
         if offset > size:
             raise ValueError(f"offset {offset} beyond file size {size}")
-        # Clamp length to EOF
         length = min(length, size - offset)
-        with open(p, "rb") as f:
+        with open(p, "rb", buffering=0) as f:
             f.seek(offset)
             data = f.read(length)
-        b64 = base64.b64encode(data).decode("ascii")
+            while len(data) < length:
+                more = f.read(length - len(data))
+                if not more:
+                    break
+                data += more
         return {
             "path": str(p),
             "offset": offset,
             "length": len(data),
-            "data_b64": b64,
-            "sha256": FileOps._chunk_sha256(data),
+            "data_b64": base64.b64encode(data).decode("ascii"),
+            "sha256": digest_bytes(data),
         }
 
     @staticmethod
@@ -1118,19 +1350,7 @@ class FileOps:
     def write_chunk(
         path: str, offset: int, data_b64: str, sha256: str | None = None, **kwargs: Any
     ) -> dict[str, Any]:
-        """Write base64-decoded bytes at *offset* in *path*.
-
-        Creates the file (and parent directories) if missing; a missing file
-        with ``offset`` > 0 is zero-padded. Overwrites bytes in place and
-        does not truncate. Validates per-chunk sha256 when provided. For text
-        edits use ``edit``/``write``.
-
-        Args:
-            path: File path.
-            offset: Byte offset (>=0).
-            data_b64: Base64-encoded bytes to write.
-            sha256: Optional expected hex sha256 of the decoded bytes.
-        """
+        """Write base64-decoded bytes at *offset* in *path* (locked, hashed)."""
         kw: dict[str, Any] = {"path": path, "offset": offset, "data_b64": data_b64}
         if sha256 is not None:
             kw["sha256"] = sha256
@@ -1148,30 +1368,37 @@ class FileOps:
         if offset < 0:
             raise ValueError("offset must be >=0")
         data = base64.b64decode(data_b64, validate=True)
-        if sha256 is not None and FileOps._chunk_sha256(data) != sha256.lower():
+        if sha256 is not None and digest_bytes(data) != sha256.lower():
             raise ValueError(f"chunk sha256 mismatch: expected {sha256}")
         p = Path(path)
-        if p.parent and str(p.parent) != ".":
-            p.parent.mkdir(parents=True, exist_ok=True)
-        # Grow / overwrite at offset
-        if p.exists():
-            with open(p, "r+b") as f:
-                f.seek(offset)
-                f.write(data)
-        else:
-            if offset != 0:
-                # Sparse prefix: write zeros then data
-                with open(p, "wb") as f:
-                    if offset > 0:
-                        f.write(b"\x00" * offset)
-                    f.write(data)
+        parent = p.parent
+        if str(parent) not in (".", ""):
+            parent.mkdir(parents=True, exist_ok=True)
+        with path_locks(path):
+            existed = p.exists()
+            if existed:
+                with open(p, "r+b", buffering=0) as f:
+                    f.seek(offset)
+                    write_all(f.fileno(), data)
+                    f.flush()
+                    with contextlib.suppress(OSError):
+                        os.fsync(f.fileno())
             else:
-                p.write_bytes(data)
+                with AtomicTemp(str(p)) as tmp:
+                    if offset:
+                        zero = b"\x00" * _io.CHUNK_SIZE
+                        remaining = offset
+                        while remaining > 0:
+                            piece = zero[: min(remaining, len(zero))]
+                            tmp.write(piece)
+                            remaining -= len(piece)
+                    tmp.write(data)
+                    tmp.commit()
         return {
             "path": str(p),
             "offset": offset,
             "written": len(data),
-            "sha256": FileOps._chunk_sha256(data),
+            "sha256": digest_bytes(data),
         }
 
     @staticmethod
@@ -1179,13 +1406,7 @@ class FileOps:
     def copy(
         src: str, dst: str, overwrite: bool = False, **kwargs: Any
     ) -> dict[str, Any]:
-        """Copy file *src* to *dst* (files only; directories are not supported).
-
-        Args:
-            src: Source path.
-            dst: Destination path.
-            overwrite: Allow overwriting *dst* when True.
-        """
+        """Copy file *src* to *dst* (files only; streamed, locked)."""
         enforcePolicy(dst, operation="copy")
         enforcePolicy(src, operation="read")
         FileOps._check_chunked_kwargs(
@@ -1204,16 +1425,22 @@ class FileOps:
             raise FileNotFoundError(str(s))
         if s.is_dir():
             raise IsADirectoryError(f"copy supports files only: {s}")
-        if d.exists() and not overwrite:
-            raise FileExistsError(f"destination exists: {d} (pass overwrite=True)")
+        if s.resolve() == d.resolve():
+            raise ValueError(f"source and destination are the same file: {s}")
         if d.parent and str(d.parent) != ".":
             d.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(s, d)
+        with path_locks(src, dst):
+            if d.exists() and not overwrite:
+                raise FileExistsError(f"destination exists: {d} (pass overwrite=True)")
+            if d.exists() and os.path.samefile(s, d):
+                raise ValueError(f"source and destination are the same file: {s}")
+            copy_streaming(str(s), str(d))
+            result_sha = digest_file(d)
         return {
             "src": str(s),
             "dst": str(d),
             "size": d.stat().st_size,
-            "sha256": FileOps._file_sha256(d),
+            "sha256": result_sha,
         }
 
     @staticmethod
@@ -1221,15 +1448,7 @@ class FileOps:
     def move(
         src: str, dst: str, overwrite: bool = False, **kwargs: Any
     ) -> dict[str, Any]:
-        """Move or rename *src* to *dst* (file or directory).
-
-        With ``overwrite`` the existing *dst* is removed first.
-
-        Args:
-            src: Source path.
-            dst: Destination path.
-            overwrite: Allow overwriting *dst* when True.
-        """
+        """Move or rename *src* to *dst* (file or directory, locked)."""
         enforcePolicy(dst, operation="move")
         enforcePolicy(src, operation="read")
         FileOps._check_chunked_kwargs(
@@ -1252,25 +1471,25 @@ class FileOps:
             raise ValueError(f"source and destination are the same file: {s}")
         if d.parent and str(d.parent) != ".":
             d.parent.mkdir(parents=True, exist_ok=True)
-        if d.exists() and overwrite:
-            if d.is_dir() and not s.is_dir():
-                raise IsADirectoryError(str(d))
-            if d.is_dir():
-                shutil.rmtree(d)
-            else:
-                d.unlink()
-        shutil.move(str(s), str(d))
+        with path_locks(src, dst):
+            if d.exists() and not overwrite:
+                raise FileExistsError(f"destination exists: {d} (pass overwrite=True)")
+            if d.exists() and os.path.samefile(s, d):
+                raise ValueError(f"source and destination are the same file: {s}")
+            if d.exists() and overwrite:
+                if d.is_dir() and not s.is_dir():
+                    raise IsADirectoryError(str(d))
+                if d.is_dir():
+                    shutil.rmtree(d)
+                else:
+                    d.unlink()
+            shutil.move(str(s), str(d))
         return {"src": str(s), "dst": str(d)}
 
     @staticmethod
     @tool_metadata(tags={ToolTag.FILE_SYSTEM, ToolTag.DESTRUCTIVE}, defer=True)  # type: ignore[misc]
     def delete(path: str, recursive: bool = False, **kwargs: Any) -> dict[str, Any]:
-        """Permanently delete *path* (file or directory); no trash, not undoable.
-
-        Args:
-            path: Path to delete.
-            recursive: Required to delete a non-empty directory.
-        """
+        """Permanently delete *path* (file or directory); no trash, not undoable."""
         enforcePolicy(path, operation="delete")
         FileOps._check_chunked_kwargs(
             "delete", {"path": path, "recursive": recursive, **kwargs}
@@ -1282,29 +1501,14 @@ class FileOps:
         except Exception:
             pass
         p = Path(path)
-        if not p.exists() and not p.is_symlink():
-            raise FileNotFoundError(str(p))
-        if p.is_dir() and not p.is_symlink():
-            if recursive:
-                shutil.rmtree(p)
+        with path_locks(path):
+            if not p.exists() and not p.is_symlink():
+                raise FileNotFoundError(str(p))
+            if p.is_dir() and not p.is_symlink():
+                if recursive:
+                    shutil.rmtree(p)
+                else:
+                    p.rmdir()
             else:
-                p.rmdir()  # raises OSError if non-empty
-        else:
-            p.unlink()
+                p.unlink()
         return {"path": str(p), "deleted": True}
-
-    # ======================
-    #  Internal Utilities
-    # ======================
-
-    @staticmethod
-    def _make_diff(ours: str, theirs: str) -> str:
-        """Generate unified diff text between two strings."""
-        return "\n".join(
-            difflib.unified_diff(ours.splitlines(), theirs.splitlines(), lineterm="")
-        )
-
-    @staticmethod
-    def _make_git_conflict(ours: str, theirs: str) -> str:
-        """Generate git merge conflict marker text between two strings."""
-        return f"<<<<<<< HEAD\n{ours}\n=======\n{theirs}\n>>>>>>> incoming\n"

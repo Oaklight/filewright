@@ -1,8 +1,13 @@
 """Multi-format file reader with line numbers and pagination.
 
-Supports plain text (with line-numbered output and offset/limit),
-Jupyter notebooks (stdlib ``json``), PDF files (optional dependency),
-and image files (returned as multimodal content blocks).
+``FileReader`` owns every read path and format dispatch: streaming text
+windows with whole-file digest, PDF page ranges, notebooks, and images.
+``FileOps.read`` and the ``Filewright`` facade both delegate here, so there
+is exactly one text-read implementation, built on :mod:`filewright._io`.
+
+Limits: text windows retain at most ``_io.MAX_RESULT_BYTES`` of content and
+truncate individual lines at ``_io.MAX_LINE_BYTES``; notebooks and images
+are refused above their size guards instead of being loaded whole.
 """
 
 from __future__ import annotations
@@ -11,11 +16,13 @@ import base64
 import io
 import json
 import logging
+import os
+import stat
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from filewright.file_ops import FileOps  # denylist helpers
-
+from . import _io
+from ._io import TextStream, iter_lines, strip_eol  # noqa: F401
 from ._metadata import ToolTag, tool_metadata
 
 if TYPE_CHECKING:
@@ -24,7 +31,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # Safety caps
-_MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB for text files
+_MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB for whole-file legacy reads
+_MAX_NOTEBOOK_BYTES = 10 * 1024 * 1024
+_MAX_IMAGE_INPUT_BYTES = 20 * 1024 * 1024
 _MAX_LINES_DEFAULT = 2000
 _MAX_PDF_PAGES = 20
 
@@ -39,9 +48,164 @@ _EXTENSION_TO_MIME = {
 }
 _MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB base64 budget
 
+_BLOCKED_DEVICE_PATHS: frozenset[str] = frozenset(
+    {
+        "/dev/zero",
+        "/dev/random",
+        "/dev/urandom",
+        "/dev/full",
+        "/dev/stdin",
+        "/dev/tty",
+        "/dev/console",
+        "/dev/stdout",
+        "/dev/stderr",
+        "/dev/fd/0",
+        "/dev/fd/1",
+        "/dev/fd/2",
+    }
+)
+
+_BINARY_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".zip",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".bz2",
+        ".xz",
+        ".7z",
+        ".rar",
+        ".exe",
+        ".dll",
+        ".so",
+        ".dylib",
+        ".o",
+        ".a",
+        ".pyc",
+        ".pyo",
+        ".class",
+        ".jar",
+        ".war",
+        ".ear",
+        ".bin",
+        ".dat",
+        ".db",
+        ".sqlite",
+        ".sqlite3",
+        ".mp3",
+        ".mp4",
+        ".avi",
+        ".mov",
+        ".mkv",
+        ".flv",
+        ".wav",
+        ".ogg",
+        ".ico",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+        ".eot",
+    }
+)
+
+_BINARY_ALLOWLIST_EXTS: frozenset[str] = frozenset(
+    {".pdf", ".ipynb", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".svgz"}
+)
+
+
+def is_blocked_device(path: str) -> bool:
+    return path in _BLOCKED_DEVICE_PATHS or (
+        path.startswith("/proc/") and path.endswith(("/fd/0", "/fd/1", "/fd/2"))
+    )
+
+
+def is_binary_path(path: str) -> bool:
+    ext = Path(path).suffix.lower()
+    if not ext or ext in _BINARY_ALLOWLIST_EXTS:
+        return False
+    return ext in _BINARY_EXTENSIONS
+
+
+def check_readable_file(path: str) -> None:
+    """Refuse blocked devices and non-regular files (facade + legacy reads)."""
+    if is_blocked_device(path) or is_blocked_device(os.path.realpath(path)):
+        raise ValueError(f"Refusing to read blocked device: {path}")
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise ValueError(f"Expected a regular file: {path}")
+
 
 class FileReader:
     """Multi-format file reader with line numbers and pagination."""
+
+    # ------------------------------------------------------------------
+    # Text window: the one streaming text-read implementation
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def read_text_window(
+        path: str,
+        offset: int = 1,
+        limit: int | None = None,
+        *,
+        line_numbers: bool = False,
+    ) -> dict[str, Any]:
+        """Return a byte-bounded text window plus the whole-file digest.
+
+        Streams the file once (hashing every byte, BOM included), counts all
+        lines, and retains only lines in ``[offset, offset+limit)`` subject
+        to the ``MAX_RESULT_BYTES`` assembly cap and per-line truncation.
+        ``content`` preserves original line endings; ``next_offset`` is
+        ``None`` at end of file.
+        """
+        if offset < 1:
+            raise ValueError("offset must be >= 1")
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
+        effective_limit = limit if limit is not None else _MAX_LINES_DEFAULT
+
+        check_readable_file(path)
+        retained: list[str] = []
+        retained_bytes = 0
+        truncated = False
+        total = 0
+        digest = ""
+        window_end = offset + effective_limit
+        with TextStream(path) as stream:
+            for line in iter_lines(stream.chunks(16384)):
+                total += 1
+                if truncated or not (offset <= total < window_end):
+                    continue
+                # Retain the raw line; line-number rendering happens once,
+                # in _renumber, so prefixes are never applied twice.
+                piece = line
+                rendered = f"{total} | {strip_eol(piece)}" if line_numbers else piece
+                piece_bytes = len(rendered.encode("utf-8")) + (1 if line_numbers else 0)
+                if retained_bytes + piece_bytes > _io.MAX_RESULT_BYTES:
+                    truncated = True
+                    # Keep hashing/counting; the next page starts at this line.
+                    continue
+                retained.append(piece)
+                retained_bytes += piece_bytes
+            digest = stream.digest
+
+        content = "".join(retained)
+        if truncated and not line_numbers:
+            content += f"\n…[result truncated at {_io.MAX_RESULT_BYTES} bytes]"
+        if line_numbers:
+            content = _renumber(retained, offset, truncated)
+        last_returned = offset + len(retained) - 1 if retained else offset - 1
+        return {
+            "digest": digest,
+            "is_symlink": os.path.islink(path),
+            "real_path": os.path.realpath(path),
+            "offset": offset,
+            "total_lines": total,
+            "next_offset": (last_returned + 1 if last_returned < total else None)
+            if retained
+            else (offset if offset <= total else None),
+            "content": content,
+        }
 
     @staticmethod
     @tool_metadata(
@@ -79,11 +243,11 @@ class FileReader:
             IsADirectoryError: If the path is a directory.
             ValueError: If offset or limit is less than 1.
         """
-        if FileOps._is_blocked_device(path):
+        if is_blocked_device(path):
             raise ValueError(
                 f"Refusing to read blocked device file: {path}. This device would block or produce infinite output."
             )
-        if FileOps._is_binary_path(path):
+        if is_binary_path(path):
             ext = Path(path).suffix.lower()
             raise ValueError(
                 f"Refusing to read binary file: {path} ({ext}). "
@@ -96,13 +260,10 @@ class FileReader:
             raise IsADirectoryError(f"Path is a directory, not a file: {path}")
         if offset < 1:
             raise ValueError("offset must be >= 1")
-
         if limit is not None and limit < 1:
             raise ValueError("limit must be >= 1")
         effective_limit = limit if limit is not None else _MAX_LINES_DEFAULT
 
-        # Size guard: a whole-file read of a huge file is refused, but an
-        # explicit offset/limit window is streamed so large files stay readable.
         file_size = p.stat().st_size
         if file_size > _MAX_FILE_SIZE_BYTES and offset == 1 and limit is None:
             return (
@@ -111,28 +272,39 @@ class FileReader:
                 f"Pass offset and limit to read a segment, e.g. offset=1, limit=500.]"
             )
 
-        start = offset - 1  # convert to 0-indexed
-        selected: list[str] = []
-        total_lines = 0
-        with open(p, encoding="utf-8", errors="replace", newline=None) as f:
-            for total_lines, line in enumerate(f, 1):
-                if start < total_lines <= start + effective_limit:
-                    selected.append(line.rstrip("\n"))
-        end = start + len(selected)
-
-        # Build line-numbered output
-        width = len(str(end))
+        window = FileReader._read_window_numbered(path, offset, effective_limit)
+        total_lines = window["total_lines"]
+        selected = window["lines"]
+        end = offset - 1 + len(selected)
+        width = len(str(max(end, 1)))
         numbered = [
             f"{i + offset:>{width}} | {line}" for i, line in enumerate(selected)
         ]
-
-        # Metadata header
         range_str = f"{offset}-{end}" if selected else "none"
         header = f"[{path}] lines {range_str} of {total_lines}"
         if end < total_lines:
             header += f" (use offset={end + 1} to read more)"
-
         return header + "\n" + "\n".join(numbered)
+
+    @staticmethod
+    def _read_window_numbered(path: str, offset: int, limit: int) -> dict[str, Any]:
+        selected: list[str] = []
+        retained_bytes = 0
+        total = 0
+        with TextStream(path) as stream:
+            for line in iter_lines(stream.chunks(16384)):
+                total += 1
+                if not (offset <= total < offset + limit):
+                    continue
+                clean = strip_eol(line)
+                piece_bytes = len(clean.encode("utf-8"))
+                if retained_bytes + piece_bytes > _io.MAX_RESULT_BYTES:
+                    # Preserve the complete file line count for the header.
+                    retained_bytes = _io.MAX_RESULT_BYTES + 1
+                    continue
+                selected.append(clean)
+                retained_bytes += piece_bytes
+        return {"total_lines": total, "lines": selected}
 
     @staticmethod
     @tool_metadata(
@@ -146,42 +318,40 @@ class FileReader:
         path: str,
         pages: str | None = None,
     ) -> str:
-        """Read a PDF file and extract text.
-
-        Uses ``pypdf`` (zero-dependency, BSD) by default. If ``pdfplumber``
-        is installed, uses it for better text quality.
+        """Extract text from a PDF file with page range support.
 
         Args:
             path: Path to PDF file.
-            pages: Page range string (e.g. ``"1-5"``, ``"3"``, ``"10-20"``).
-                Max 20 pages per call. Defaults to all pages (up to cap).
+            pages: Page range string (e.g. ``"1-5"``, ``"3"``, ``"3-"``).
+                Defaults to first 20 pages.
 
         Returns:
-            Extracted text content with page markers.
+            Extracted text with page markers.
 
         Raises:
             FileNotFoundError: If the file does not exist.
-            ImportError: If neither ``pypdf`` nor ``pdfplumber`` is installed.
-            ValueError: If page range is invalid.
+            ValueError: If page range is invalid or no PDF library available.
         """
         p = Path(path)
         if not p.exists():
             raise FileNotFoundError(f"File not found: {path}")
 
-        start_page, end_page = FileReader._parse_page_range(pages)
+        start, end = FileReader._parse_page_range(pages) if pages else (0, -1)
 
-        # Try pdfplumber first (better quality), fall back to pypdf
         try:
-            return FileReader._read_pdf_pdfplumber(p, start_page, end_page)
+            from pypdf import PdfReader  # noqa: F401
+
+            return FileReader._read_pdf_pypdf(p, start, end)
         except ImportError:
             pass
 
         try:
-            return FileReader._read_pdf_pypdf(p, start_page, end_page)
+            import pdfplumber  # noqa: F401
+
+            return FileReader._read_pdf_pdfplumber(p, start, end)
         except ImportError:
-            raise ImportError(
-                "PDF reading requires 'pypdf' or 'pdfplumber'. "
-                "Install with: pip install filewright[reader]"
+            raise ValueError(
+                "No PDF library available. Install with: pip install pypdf"
             ) from None
 
     @staticmethod
@@ -195,7 +365,8 @@ class FileReader:
     def read_notebook(path: str) -> str:
         """Read a Jupyter notebook and return formatted cell contents.
 
-        Uses stdlib ``json`` only — no external dependencies.
+        Uses stdlib ``json`` only — no external dependencies.  Refuses
+        notebooks over the size guard instead of loading them whole.
 
         Args:
             path: Path to ``.ipynb`` file.
@@ -205,12 +376,17 @@ class FileReader:
 
         Raises:
             FileNotFoundError: If the file does not exist.
-            ValueError: If the file is not a valid notebook.
+            ValueError: If the file is not a valid notebook or is too large.
         """
         p = Path(path)
         if not p.exists():
             raise FileNotFoundError(f"File not found: {path}")
-
+        size = p.stat().st_size
+        if size > _MAX_NOTEBOOK_BYTES:
+            raise ValueError(
+                f"Notebook too large: {size:,} bytes "
+                f"(limit {_MAX_NOTEBOOK_BYTES:,}). Use format=text to page it."
+            )
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
         except json.JSONDecodeError as e:
@@ -219,7 +395,6 @@ class FileReader:
         if "cells" not in data:
             raise ValueError(f"Not a valid Jupyter notebook (no 'cells' key): {path}")
 
-        # Detect language from kernel info
         lang = "python"
         kernel_info = data.get("metadata", {}).get("kernelspec", {})
         if kernel_info.get("language"):
@@ -239,7 +414,6 @@ class FileReader:
                 lines.append(source)
                 lines.append("```")
 
-                # Process outputs
                 for output in cell.get("outputs", []):
                     output_text = FileReader._extract_notebook_output(output)
                     if output_text:
@@ -263,33 +437,12 @@ class FileReader:
     ) -> list[ContentBlock]:
         """Read an image file and return as multimodal content blocks.
 
-        Returns a list of content blocks (TextBlock + ImageBlock) that the
-        toolregistry pipeline can expand into format-specific multimodal
-        messages via ``expand_content_blocks()``.
-
-        If the base64-encoded image exceeds ``max_size``, Pillow is used to
-        downsample it. If Pillow is not installed, the original image is
-        returned with a warning.
+        Refuses inputs above ``_MAX_IMAGE_INPUT_BYTES`` rather than loading
+        them whole; oversized results are downsampled when Pillow exists.
 
         Args:
             path: Path to image file (.png, .jpg, .jpeg, .gif, .webp).
             max_size: Maximum base64-encoded size in bytes. Defaults to 5 MB.
-
-        Returns:
-            A list of two content blocks::
-
-                [
-                    {"type": "text", "text": "[Image: name (mime, size)]"},
-                    {"type": "image", "source": {
-                        "type": "base64",
-                        "media_type": "image/png",
-                        "data": "iVBOR..."
-                    }}
-                ]
-
-        Raises:
-            FileNotFoundError: If the file does not exist.
-            ValueError: If the file extension is not supported.
         """
         from toolregistry.llm import Base64ImageSource, ImageBlock, TextBlock
 
@@ -304,9 +457,15 @@ class FileReader:
                 f"Supported: {', '.join(sorted(_SUPPORTED_IMAGE_EXTENSIONS))}"
             )
 
+        raw_size = p.stat().st_size
+        if raw_size > _MAX_IMAGE_INPUT_BYTES:
+            raise ValueError(
+                f"Image too large: {raw_size:,} bytes "
+                f"(limit {_MAX_IMAGE_INPUT_BYTES:,})."
+            )
+
         media_type = _EXTENSION_TO_MIME[ext]
         img_data = p.read_bytes()
-        raw_size = len(img_data)
 
         b64_data = base64.b64encode(img_data).decode("ascii")
 
@@ -331,27 +490,83 @@ class FileReader:
         ]
 
     @staticmethod
+    def read_dispatch(
+        path: str,
+        *,
+        offset: int | None = None,
+        limit: int | None = None,
+        format: str = "auto",
+        digest_only: bool = False,
+        line_numbers: bool = False,
+        max_size: int | None = None,
+    ) -> Any:
+        """Format dispatch shared by the facade (no tool metadata here)."""
+        check_readable_file(path)
+        if format not in {"auto", "text", "pdf", "notebook", "image", "bytes"}:
+            raise ValueError(f"Unknown read format: {format}")
+        if digest_only:
+            return {
+                "digest": _io.digest_file(path),
+                "is_symlink": os.path.islink(path),
+                "real_path": os.path.realpath(path),
+            }
+        if format == "auto":
+            ext = Path(path).suffix.lower()
+            if ext == ".pdf":
+                format = "pdf"
+            elif ext == ".ipynb":
+                format = "notebook"
+            elif ext in _SUPPORTED_IMAGE_EXTENSIONS:
+                format = "image"
+            elif is_binary_path(path):
+                format = "bytes"
+            else:
+                format = "text"
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
+        if max_size is not None and (format != "image" or max_size < 1):
+            raise ValueError("max_size must be positive and is only for images")
+        if line_numbers and format != "text":
+            raise ValueError("line_numbers is only for text")
+        if format == "bytes":
+            from filewright.file_ops import FileOps
+
+            return FileOps.read_chunk(
+                path, offset if offset is not None else 0, limit or 8192
+            )
+        if format in {"image", "notebook"}:
+            if offset is not None or limit is not None:
+                raise ValueError("Use format=text or bytes to page raw file content")
+            if format == "image":
+                return (
+                    FileReader.read_image(path)
+                    if max_size is None
+                    else FileReader.read_image(path, max_size)
+                )
+            return FileReader.read_notebook(path)
+        start = offset if offset is not None else 1
+        if start < 1:
+            raise ValueError("offset must be >= 1 for text and PDF")
+        if format == "pdf":
+            return FileReader.read_pdf(
+                path, f"{start}-{start + min(limit or 20, 20) - 1}"
+            )
+        try:
+            return FileReader.read_text_window(
+                path, start, limit or 2000, line_numbers=line_numbers
+            )
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                "File is not supported text; use format='bytes' to read raw data"
+            ) from exc
+
+    @staticmethod
     def _downsample_image(
         img_data: bytes,
         media_type: str,
         max_size: int,
     ) -> tuple[bytes, str]:
-        """Downsample an image to fit within the base64 size budget.
-
-        Uses adaptive quality reduction based on ``target_ratio``. Strategy
-        inspired by payload-size-based compression (similar to argo-proxy).
-
-        If Pillow is not available, returns the original data with a warning
-        logged.
-
-        Args:
-            img_data: Raw image bytes.
-            media_type: MIME type of the image.
-            max_size: Target maximum base64-encoded size in bytes.
-
-        Returns:
-            Tuple of (compressed_bytes, output_media_type).
-        """
+        """Downsample an image to fit within the base64 size budget."""
         try:
             from PIL import Image
         except ImportError:
@@ -362,6 +577,8 @@ class FileReader:
             return img_data, media_type
 
         current_b64_size = len(base64.b64encode(img_data))
+        if current_b64_size == 0:
+            return img_data, media_type
         target_ratio = max_size / current_b64_size
 
         img = Image.open(io.BytesIO(img_data))
@@ -380,7 +597,7 @@ class FileReader:
             if img.mode in ("RGBA", "LA", "P"):
                 background = Image.new("RGB", img.size, (255, 255, 255))
                 if img.mode == "P":
-                    img = img.convert("RGBA")
+                    img = img.convert("RGB")
                 background.paste(img, mask=img.split()[-1])
                 img = background
             else:
@@ -401,25 +618,13 @@ class FileReader:
             img.save(buf, format="JPEG", quality=quality)
             return buf.getvalue(), "image/jpeg"
 
-        # Fallback: return as-is
         return img_data, media_type
 
     # --- Private helpers ---
 
     @staticmethod
     def _parse_page_range(pages: str | None) -> tuple[int, int]:
-        """Parse a page range string into (start, end) 0-indexed.
-
-        Args:
-            pages: Page range like "1-5", "3", or None for all.
-
-        Returns:
-            Tuple of (start_page, end_page) as 0-indexed integers.
-            end_page is -1 to indicate "to the end".
-
-        Raises:
-            ValueError: If page range format is invalid.
-        """
+        """Parse a page range string into (start, end) 0-indexed."""
         if pages is None:
             return (0, -1)
 
@@ -447,21 +652,11 @@ class FileReader:
 
     @staticmethod
     def _clamp_page_range(start: int, end: int, total_pages: int) -> tuple[int, int]:
-        """Clamp page range to valid bounds.
-
-        Args:
-            start: 0-indexed start page.
-            end: 0-indexed end page (-1 means to the end).
-            total_pages: Total number of pages in the document.
-
-        Returns:
-            Clamped (start, end) tuple, both 0-indexed inclusive.
-        """
+        """Clamp page range to valid bounds, capped at ``_MAX_PDF_PAGES``."""
         if end == -1:
             end = total_pages - 1
         end = min(end, total_pages - 1)
 
-        # Enforce page cap
         if end - start + 1 > _MAX_PDF_PAGES:
             end = start + _MAX_PDF_PAGES - 1
 
@@ -469,16 +664,7 @@ class FileReader:
 
     @staticmethod
     def _read_pdf_pypdf(p: Path, start: int, end: int) -> str:
-        """Extract text from PDF using pypdf.
-
-        Args:
-            p: Path to PDF file.
-            start: 0-indexed start page.
-            end: 0-indexed end page (-1 means to the end).
-
-        Returns:
-            Extracted text with page markers.
-        """
+        """Extract text from PDF using pypdf."""
         from pypdf import PdfReader
 
         reader = PdfReader(str(p))
@@ -496,16 +682,7 @@ class FileReader:
 
     @staticmethod
     def _read_pdf_pdfplumber(p: Path, start: int, end: int) -> str:
-        """Extract text from PDF using pdfplumber (higher quality).
-
-        Args:
-            p: Path to PDF file.
-            start: 0-indexed start page.
-            end: 0-indexed end page (-1 means to the end).
-
-        Returns:
-            Extracted text with page markers.
-        """
+        """Extract text from PDF using pdfplumber."""
         import pdfplumber
 
         with pdfplumber.open(str(p)) as pdf:
@@ -525,14 +702,7 @@ class FileReader:
 
     @staticmethod
     def _extract_notebook_output(output: dict) -> str | None:
-        """Extract text from a single notebook cell output.
-
-        Args:
-            output: A notebook cell output dict.
-
-        Returns:
-            Extracted text string, or None if output is not text-representable.
-        """
+        """Extract text from a single notebook cell output."""
         output_type = output.get("output_type", "")
 
         if output_type == "stream":
@@ -560,3 +730,22 @@ class FileReader:
             return f"{ename}: {evalue}"
 
         return None
+
+
+def _eol_of(line: str) -> str:
+    if line.endswith("\r\n"):
+        return "\r\n"
+    if line.endswith("\n") or line.endswith("\r"):
+        return line[-1]
+    return ""
+
+
+def _renumber(retained: list[str], offset: int, truncated: bool) -> str:
+    parts: list[str] = []
+    for i, piece in enumerate(retained):
+        body = strip_eol(piece)
+        parts.append(f"{offset + i} | {body}")
+    content = "\n".join(parts)
+    if truncated:
+        content += f"\n…[result truncated at {_io.MAX_RESULT_BYTES} bytes]"
+    return content
