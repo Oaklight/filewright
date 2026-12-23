@@ -22,6 +22,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Docker image/docs/badge target `oaklight/filewright-server`.
 - See hub `toolregistry-hub` changelog for in-flight file-tool work (vendored from hub).
 
+### Fixed
+
+- Docker image installs `filewright[server-all]` so both the OpenAPI and MCP transports start (previously `filewright[server]` omitted the `mcp` SDK).
+- Documented admin panel configuration (`--admin-port`, host binding, no CLI authentication, Caddy basic-auth gating) in both READMEs and in the bilingual `docker/README*.md` files.
+
 ### Performance
 
 - `_io.iter_lines` gains an LF-only fast path. Interleaved A/B on the same machine: 2000-line read window ~2x faster, grep over 200 LF files ~1.7x faster. Output and `strict` semantics are identical to the generic path.

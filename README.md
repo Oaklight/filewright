@@ -15,6 +15,11 @@
   <img src="https://img.shields.io/badge/python-3.10%2B-blue.svg" alt="Python 3.10+">
 </p>
 
+<p align="center">
+  <a href="README.md">English</a> |
+  <a href="README_zh.md">中文</a>
+</p>
+
 **Atomic file operations for LLM agents — safe by default.**
 
 Filewright gives agents six filesystem tools with cross-platform atomic text writes, encoding-aware edits, and symlink/path hardening.
@@ -27,6 +32,7 @@ pip install filewright
 pip install filewright[reader]        # pypdf
 pip install filewright[reader_image]  # Pillow
 pip install filewright[toolregistry] # ToolRegistry adapter
+pip install "filewright[server-all]" # OpenAPI + MCP server (admin support)
 ```
 
 ## Quick start
@@ -109,24 +115,42 @@ are replaced by `filewright-read`, `filewright-write`, `filewright-edit`,
 - Multi-file patches (`edit(edits=[...])` — add/update/delete/move, EOL-preserving, diff capped ~4 KB)
 - Chunked binary transfer (`read`/`write` with byte offsets, `info` checksums, `manage` operations)
 - Protected-root & nonexistent-target hardening (`isProtectedPath`/`resolveDeepestExistingAncestor`, symlinked-parent aware)
-- Optional ToolRegistry integration via `filewright[toolregistry]` and standalone server via `filewright[server]` (`filewright-server openapi|mcp|gateway`)
+- Optional ToolRegistry integration via `filewright[toolregistry]` and standalone server via `filewright[server-all]` (`filewright-server openapi|mcp|gateway`); enable the admin panel with `--admin-port`
 
 ## Docker
 
 ```bash
-# Build local image
-docker build -t oaklight/filewright-server:latest .
+# Build from a published version; the Dockerfile copies dist/
+mkdir -p dist
+docker build -f docker/Dockerfile --build-arg PACKAGE_VERSION=0.14.0 \
+  -t oaklight/filewright-server:0.14.0 .
 # Or pull
 docker pull oaklight/filewright-server:latest
-docker run --rm --entrypoint filewright-server oaklight/filewright-server:latest --help
 ```
+
+Run MCP over streamable HTTP with the admin panel enabled:
+
+```bash
+docker run --rm -p 8000:8000 -p 8001:8001 -v "$PWD/data:/data" \
+  oaklight/filewright-server:latest \
+  filewright-server mcp --transport=streamable-http \
+    --host=0.0.0.0 --port=8000 --admin-port=8001
+```
+
+- MCP endpoint: http://localhost:8000/mcp
+- Admin panel: http://localhost:8001/
+- `--admin-port` starts the admin UI/REST API and enables tool-call logging.
+- The admin server binds to `--host`. In a container, pass `--host=0.0.0.0`; the `127.0.0.1` default is unreachable through port mapping.
+- `filewright-server` has no admin authentication. Keep the admin port on a trusted network or behind an authenticating proxy.
 
 ### Docker Compose (OpenAPI + MCP + SSE with Caddy gateway)
 
 ```bash
 cd docker
-cp .env.sample .env  # set API_BEARER_TOKEN and edit the admin hash in Caddyfile
-docker compose up -d
+cp .env.sample .env  # set API_BEARER_TOKEN
+docker run --rm caddy:2-alpine caddy hash-password --plaintext 'YOUR_PASSWORD'
+# Replace REPLACE_WITH_BCRYPT_HASH in docker/Caddyfile with the printed hash
+IMAGE_TAG=0.14.0 docker compose up -d
 ```
 
 - Gateway: http://localhost:8080
@@ -135,9 +159,9 @@ docker compose up -d
 - MCP SSE: http://localhost:8080/sse
 - Admin panels (basic-auth gated by Caddy): `/admin/openapi/`, `/admin/mcp-http/`, `/admin/mcp-sse/`
 
-Then `docker compose -f compose.dev.yaml up` for a local source build.
+The Compose stack keeps admin ports on the internal network and proxies them through Caddy, so `/admin/*` requires the basic-auth password. `compose.dev.yaml` builds from local source and publishes `8000`/`8001` directly, with an unauthenticated admin panel.
 
-See [`docker/`](docker/) for the Dockerfile, compose files, Caddyfile, and `.env.sample`.
+Build arguments for TestPyPI pre-releases and local wheels are in [`docker/README.md`](docker/README.md) (English) and [`docker/README_zh.md`](docker/README_zh.md) (中文). They also cover admin binding rules, permissions, and troubleshooting.
 
 ## License
 
