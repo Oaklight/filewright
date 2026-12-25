@@ -38,6 +38,7 @@ class Filewright:
         digest_only: bool = False,
         line_numbers: bool = False,
         max_size: int | None = None,
+        _ctx=None,
     ) -> Any:
         """Read files; automatically detect text, PDF, notebook, image or binary format.
 
@@ -63,6 +64,7 @@ class Filewright:
             digest_only=digest_only,
             line_numbers=line_numbers,
             max_size=max_size,
+            _ctx=_ctx,
         )
 
     @staticmethod
