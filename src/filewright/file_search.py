@@ -69,6 +69,12 @@ class GrepMatch(TypedDict):
     content: str
 
 
+def _emit_matches(ctx, matches):
+    if ctx is not None and hasattr(ctx, "report_result"):
+        for match in matches:
+            ctx.report_result(match)
+
+
 class FileSearch:
     """File and content search tools."""
 
@@ -143,6 +149,7 @@ class FileSearch:
         file_pattern: str | None = None,
         max_results: int = 50,
         respect_gitignore: Annotated[bool | None, _RESPECT_GITIGNORE_DOC] = None,
+        _ctx=None,
     ) -> list[GrepMatch]:
         """Search file contents using regex.
 
@@ -183,6 +190,7 @@ class FileSearch:
 
         if target.is_file():
             FileSearch._grep_file(target, regex, target.parent, results, effective_max)
+            _emit_matches(_ctx, results)
             return results
 
         # Directory search
@@ -190,6 +198,8 @@ class FileSearch:
         ignore = FileSearch._gitignore(target, respect_gitignore)
 
         for filepath in sorted(files):
+            if _ctx is not None:
+                _ctx.check_cancelled()
             if len(results) >= effective_max:
                 break
             if not filepath.is_file():
@@ -198,7 +208,12 @@ class FileSearch:
                 continue
             if file_pattern and not fnmatch.fnmatch(filepath.name, file_pattern):
                 continue
-            if FileSearch._grep_file(filepath, regex, target, results, effective_max):
+            start = len(results)
+            stop = FileSearch._grep_file(
+                filepath, regex, target, results, effective_max
+            )
+            _emit_matches(_ctx, results[start:])
+            if stop:
                 break
 
         return results

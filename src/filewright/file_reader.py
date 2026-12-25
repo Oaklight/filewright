@@ -149,6 +149,7 @@ class FileReader:
         limit: int | None = None,
         *,
         line_numbers: bool = False,
+        _ctx=None,
     ) -> dict[str, Any]:
         """Return a byte-bounded text window plus the whole-file digest.
 
@@ -174,6 +175,8 @@ class FileReader:
         with TextStream(path) as stream:
             for line in iter_lines(stream.chunks(16384)):
                 total += 1
+                if _ctx is not None and total % 256 == 1:
+                    _ctx.check_cancelled()
                 if truncated or not (offset <= total < window_end):
                     continue
                 # Retain the raw line; line-number rendering happens once,
@@ -187,6 +190,8 @@ class FileReader:
                     continue
                 retained.append(piece)
                 retained_bytes += piece_bytes
+                if _ctx is not None and hasattr(_ctx, "report_result"):
+                    _ctx.report_result({"line": total, "content": rendered})
             digest = stream.digest
 
         content = "".join(retained)
@@ -499,6 +504,7 @@ class FileReader:
         digest_only: bool = False,
         line_numbers: bool = False,
         max_size: int | None = None,
+        _ctx=None,
     ) -> Any:
         """Format dispatch shared by the facade (no tool metadata here)."""
         check_readable_file(path)
@@ -553,7 +559,7 @@ class FileReader:
             )
         try:
             return FileReader.read_text_window(
-                path, start, limit or 2000, line_numbers=line_numbers
+                path, start, limit or 2000, line_numbers=line_numbers, _ctx=_ctx
             )
         except UnicodeDecodeError as exc:
             raise ValueError(
