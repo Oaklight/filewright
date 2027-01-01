@@ -1,71 +1,21 @@
 services:
-  gateway:
-    image: caddy:2-alpine
-    ports:
-      - "${GATEWAY_PORT:-8080}:8080"
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-    depends_on:
-      - openapi
-      - mcp-streamable-http
-      - mcp-sse
-    restart: unless-stopped
-
-  openapi:
+  filewright:
     image: oaklight/filewright-server:${IMAGE_TAG:-latest}
-    expose:
-      - "8000"
-      - "8001"
+    ports:
+      - "${PORT:-8000}:8000"
     env_file:
       - .env
     # volumes:
     #   - ./data:/data  # optional: shared workspace for the file tools
+    # The gateway serves OpenAPI (/openapi), MCP streamable HTTP (/mcp),
+    # legacy SSE (/sse) and the opt-in admin panel (/admin) on one port.
+    # Enable the admin panel by adding:
+    #   --admin --admin-token-file /config/admin-token
     command:
       [
         "filewright-server",
-        "openapi",
+        "gateway",
         "--host=0.0.0.0",
         "--port=8000",
-        "--admin-port=8001",
-      ]
-    restart: unless-stopped
-
-  mcp-streamable-http:
-    image: oaklight/filewright-server:${IMAGE_TAG:-latest}
-    expose:
-      - "8000"
-      - "8001"
-    env_file:
-      - .env
-    # volumes:
-    #   - ./data:/data
-    command:
-      [
-        "filewright-server",
-        "mcp",
-        "--transport=streamable-http",
-        "--host=0.0.0.0",
-        "--port=8000",
-        "--admin-port=8001",
-      ]
-    restart: unless-stopped
-
-  mcp-sse:
-    image: oaklight/filewright-server:${IMAGE_TAG:-latest}
-    expose:
-      - "8000"
-      - "8001"
-    env_file:
-      - .env
-    # volumes:
-    #   - ./data:/data
-    command:
-      [
-        "filewright-server",
-        "mcp",
-        "--transport=sse",
-        "--host=0.0.0.0",
-        "--port=8000",
-        "--admin-port=8001",
       ]
     restart: unless-stopped

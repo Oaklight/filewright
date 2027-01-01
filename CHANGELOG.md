@@ -12,12 +12,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Compact `Filewright` class for agent integration: six eager tools cover the existing 18 file operations. Text reading returns paginated content and its whole-file digest from one byte stream; PDF, notebook and image handling is automatic by extension.
-- Docker Compose stack with Caddy gateway gating OpenAPI, MCP streamable HTTP, and MCP SSE, plus admin-panel basic auth; `docker/Caddyfile`, `docker/.env.sample`, `docker/compose.dev.yaml`.
-- `filewright-server` accepts `--admin-port` on `openapi`, `mcp`, and `gateway` to enable the core admin panel.
+- Docker Compose stack with a single gateway service serving OpenAPI, MCP streamable HTTP, MCP SSE, and the opt-in admin panel on one port; `docker/.env.sample`, `docker/compose.dev.yaml`.
+- Packaged default config `filewright/data/default.yaml` so `filewright-server` serving commands work without `--config`.
 - `bench/bench_concurrency.py` (stdlib only): concurrency load benchmark (read/write/edit/search/mixed; p50/p95/p99, ops/s, peak RSS, peak FD; thread or process clients) plus `micro` mode (mmap vs buffered, chunk size).
 
 ### Changed
 
+- **Breaking — server CLI on toolregistry-server 0.13:** `filewright-server` now
+  uses `toolregistry_server.cli.CLI` with `openapi` / `mcp` / `gateway` /
+  `keys` / `local-hub` / `hub-shim` subcommands. The legacy flat flags
+  `--admin-port`, `--reload`, and the top-level `--transport` selection are
+  removed; pass `--transport` to `mcp` and pass `--config` or rely on the
+  packaged default config. `--host`/`--port` now come from the
+  toolregistry-server subcommands.
+- **Breaking — admin panel moved to the gateway:** `registry.enable_admin` and
+  `FilewrightApp(admin_port=...)` are removed. Enable the admin panel with
+  `filewright-server gateway --admin` plus `--admin-token` or
+  `--admin-token-file`.
+- **Dependencies:** `filewright[server]` now requires
+  `toolregistry>=0.24.0,<1.0.0` and `toolregistry-server>=0.13.0`; the
+  `server_openapi` / `server_mcp` / `server_all` extras use the same floor.
+- **Docker:** the image is built on `oaklight/toolregistry-server:0.13.0` and
+  installs only `filewright[server-all]`; the default command is
+  `filewright-server gateway --host=0.0.0.0 --port=8000`. Compose runs one
+  gateway service on port 8000 instead of the three-service Caddy stack; the
+  `Caddyfile` is removed.
 - **Agent API change:** standalone registration exposes only `filewright-read`, `filewright-write`, `filewright-edit`, `filewright-search`, `filewright-info`, and `filewright-manage`. The original Python classes remain available for library compatibility.
 - Docker image/docs/badge target `oaklight/filewright-server`.
 - See hub `toolregistry-hub` changelog for in-flight file-tool work (vendored from hub).
@@ -25,7 +44,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Docker image installs `filewright[server-all]` so both the OpenAPI and MCP transports start (previously `filewright[server]` omitted the `mcp` SDK).
-- Documented admin panel configuration (`--admin-port`, host binding, no CLI authentication, Caddy basic-auth gating) in both READMEs and in the bilingual `docker/README*.md` files.
+- Documented the toolregistry-server 0.13 subcommands, gateway endpoints, and token-protected admin panel in both READMEs and in the bilingual `docker/README*.md` files.
 
 ### Performance
 

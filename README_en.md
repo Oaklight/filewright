@@ -32,7 +32,7 @@ pip install filewright
 pip install filewright[reader]        # pypdf
 pip install filewright[reader_image]  # Pillow
 pip install filewright[toolregistry] # ToolRegistry adapter
-pip install "filewright[server-all]" # OpenAPI + MCP server (admin support)
+pip install "filewright[server-all]" # OpenAPI + MCP server (gateway + admin panel)
 ```
 
 ## Quick start
@@ -83,7 +83,7 @@ server tool names are replaced with the `filewright-*` namespace.
 - Encoding/BOM/line-ending preservation (utf-8/utf-16 detection, CRLF handling, empty-file utf-8 fallback)
 - Symlink & blocked-device hardening (`BLOCKED_DEVICE_PATHS`, parent-symlink walk)
 - In-range reads (`offset`/`limit`) + binary-extension allowlist
-- Optional ToolRegistry integration via `filewright[toolregistry]` and standalone server via `filewright[server-all]` (`filewright-server openapi|mcp|gateway`); enable the admin panel with `--admin-port`
+- Optional ToolRegistry integration via `filewright[toolregistry]` and standalone server via `filewright[server-all]` (`filewright-server openapi|mcp|gateway`); the admin panel is served by the gateway (`filewright-server gateway --admin --admin-token-file PATH`)
 
 ## Docker
 
@@ -96,40 +96,66 @@ docker build -f docker/Dockerfile --build-arg PACKAGE_VERSION=0.14.0 \
 docker pull oaklight/filewright-server:latest
 ```
 
-Run MCP over streamable HTTP with the admin panel enabled:
+The image is built on `oaklight/toolregistry-server` and installs only
+`filewright`. Its default command runs the unified gateway on port 8000:
 
 ```bash
-docker run --rm -p 8000:8000 -p 8001:8001 -v "$PWD/data:/data" \
-  oaklight/filewright-server:latest \
-  filewright-server mcp --transport=streamable-http \
-    --host=0.0.0.0 --port=8000 --admin-port=8001
+docker run --rm -p 8000:8000 -v "$PWD/data:/data" \
+  oaklight/filewright-server:latest
 ```
 
-- MCP endpoint: http://localhost:8000/mcp
-- Admin panel: http://localhost:8001/
-- `--admin-port` starts the admin UI/REST API and enables tool-call logging.
-- The admin server binds to `--host`. In a container, pass `--host=0.0.0.0`; the `127.0.0.1` default is unreachable through port mapping.
-- `filewright-server` has no admin authentication. Keep the admin port on a trusted network or behind an authenticating proxy.
+Endpoints:
 
-### Docker Compose (OpenAPI + MCP + SSE with Caddy gateway)
+- OpenAPI docs: http://localhost:8000/openapi/docs
+- OpenAPI document: http://localhost:8000/openapi/openapi.json
+- MCP streamable HTTP: http://localhost:8000/mcp
+- MCP SSE: http://localhost:8000/sse
+- Admin panel: http://localhost:8000/admin (opt-in)
+
+Run a single frontend instead of the gateway:
+
+```bash
+docker run --rm -p 8000:8000 -v "$PWD/data:/data" \
+  oaklight/filewright-server:latest \
+  filewright-server openapi --host=0.0.0.0 --port=8000
+
+docker run --rm -p 8000:8000 -v "$PWD/data:/data" \
+  oaklight/filewright-server:latest \
+  filewright-server mcp --transport=streamable-http --host=0.0.0.0 --port=8000
+```
+
+Enable the admin panel with an operator token (the gateway rejects `--admin`
+without one):
+
+```bash
+docker run --rm -p 8000:8000 -v "$PWD/data:/data" \
+  oaklight/filewright-server:latest \
+  filewright-server gateway --host=0.0.0.0 --port=8000 \
+    --admin --admin-token-file=/config/admin-token
+```
+
+### Docker Compose (single gateway service)
 
 ```bash
 cd docker
 cp .env.sample .env  # set API_BEARER_TOKEN
-docker run --rm caddy:2-alpine caddy hash-password --plaintext 'YOUR_PASSWORD'
-# Replace REPLACE_WITH_BCRYPT_HASH in docker/Caddyfile with the printed hash
 IMAGE_TAG=0.14.0 docker compose up -d
 ```
 
-- Gateway: http://localhost:8080
-- OpenAPI docs: http://localhost:8080/docs
-- MCP streamable HTTP: http://localhost:8080/mcp
-- MCP SSE: http://localhost:8080/sse
-- Admin panels (basic-auth gated by Caddy): `/admin/openapi/`, `/admin/mcp-http/`, `/admin/mcp-sse/`
+- Gateway: http://localhost:8000
+- OpenAPI docs: http://localhost:8000/openapi/docs
+- OpenAPI document: http://localhost:8000/openapi/openapi.json
+- MCP streamable HTTP: http://localhost:8000/mcp
+- MCP SSE: http://localhost:8000/sse
+- Admin panel: http://localhost:8000/admin (opt-in, token-protected)
 
-The Compose stack keeps admin ports on the internal network and proxies them through Caddy, so `/admin/*` requires the basic-auth password. `compose.dev.yaml` builds from local source and publishes `8000`/`8001` directly, with an unauthenticated admin panel.
+Set `PORT` to change the published port (default `8000`) and `IMAGE_TAG` to
+pin the image version (default `latest`). `compose.dev.yaml` builds from local
+source on port `8000`.
 
-Build arguments for TestPyPI pre-releases and local wheels are in [`docker/README.md`](docker/README.md) (English) and [`docker/README_zh.md`](docker/README_zh.md) (中文). They also cover admin binding rules, permissions, and troubleshooting.
+Build arguments for TestPyPI pre-releases and local wheels are in
+[`docker/README.md`](docker/README.md) (English) and
+[`docker/README_zh.md`](docker/README_zh.md) (中文).
 
 ## License
 

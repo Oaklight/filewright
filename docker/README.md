@@ -1,7 +1,9 @@
 # Filewright Server Docker
 
-Container image for `filewright-server`: OpenAPI, MCP (streamable HTTP and
-SSE), unified gateway, and the ToolRegistry admin panel.
+Container image for `filewright-server`, built on the
+`oaklight/toolregistry-server` base image. One gateway process exposes
+OpenAPI, MCP (streamable HTTP and SSE), and the opt-in admin panel on port
+8000.
 
 Image: `oaklight/filewright-server` (Docker Hub).
 
@@ -9,15 +11,14 @@ Image: `oaklight/filewright-server` (Docker Hub).
 
 ## What is in the image
 
-- Base: `python:3.10-slim`; the server runs as non-root user `appuser` (UID
-  10001).
-- Package: `filewright[server-all]`, which installs `toolregistry`,
-  `toolregistry-server[gateway]`, and `toolregistry-server[mcp]`. The
-  `[server]` extra alone does **not** install the `mcp` SDK.
-- Entrypoint command:
-  `filewright-server openapi --host=0.0.0.0 --port=8000 --admin-port=8001`.
-  Pass another subcommand (`mcp`, `gateway`) to override it.
-- Ports: `8000` for API/MCP traffic, `8001` for the admin panel.
+- Base: `oaklight/toolregistry-server:0.13.0` (Python 3.12); the server runs
+  as non-root user `appuser` (UID 10001).
+- Package: `filewright[server-all]`, which installs `filewright` plus
+  `toolregistry` and `toolregistry-server`.
+- Default command:
+  `filewright-server gateway --host=0.0.0.0 --port=8000`.
+  Pass another subcommand (`openapi`, `mcp`) to override it.
+- Port: `8000` for OpenAPI, MCP, SSE, and the admin panel.
 
 ## Build
 
@@ -59,116 +60,133 @@ docker build -f docker/Dockerfile \
 
 # Optional package index mirror
 docker build -f docker/Dockerfile --build-arg PYPI_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple ...
+
+# Pick another toolregistry-server base image tag
+docker build -f docker/Dockerfile --build-arg SERVER_VERSION=0.13.0 ...
 ```
 
-`PACKAGE_VERSION` and `EXTRA_INDEX_URL` are the same build arguments used by
-`.github/workflows/docker.yml`.
+`PACKAGE_VERSION`, `EXTRA_INDEX_URL`, and `LOCAL_WHEEL` are the same build
+arguments used by `.github/workflows/docker.yml`.
 
 ## Run
 
 The mounted directory is the shared workspace for the file tools
 (`/data:/data` below).
 
-OpenAPI (image default command):
+Gateway (image default command):
 
 ```bash
-docker run --rm -p 8000:8000 -p 8001:8001 \
+docker run --rm -p 8000:8000 \
   -v "$PWD/data:/data" oaklight/filewright-server:0.14.0.dev1-local
+```
+
+OpenAPI only:
+
+```bash
+docker run --rm -p 8000:8000 \
+  -v "$PWD/data:/data" oaklight/filewright-server:0.14.0.dev1-local \
+  filewright-server openapi --host=0.0.0.0 --port=8000
 ```
 
 MCP over streamable HTTP:
 
 ```bash
-docker run --rm --name filewright-mcp -p 8000:8000 -p 8001:8001 \
+docker run --rm --name filewright-mcp -p 8000:8000 \
   -v "$PWD/data:/data" oaklight/filewright-server:0.14.0.dev1-local \
   filewright-server mcp --transport=streamable-http \
-    --host=0.0.0.0 --port=8000 --admin-port=8001
+    --host=0.0.0.0 --port=8000
 ```
 
 - MCP endpoint: `http://localhost:8000/mcp`
 - MCP over SSE: replace the subcommand options with
-  `mcp --transport=sse --host=0.0.0.0 --port=8000 --admin-port=8001`
+  `mcp --transport=sse --host=0.0.0.0 --port=8000`
 - MCP over stdio: `docker run -i --rm -v "$PWD/data:/data" IMAGE filewright-server mcp`
+
+Endpoints served by the gateway:
+
+| Path | Frontend |
+| --- | --- |
+| `/openapi/docs` | OpenAPI documentation |
+| `/openapi/openapi.json` | OpenAPI document |
+| `/mcp` | MCP streamable HTTP |
+| `/sse` | MCP SSE |
+| `/admin` | Admin panel (opt-in) |
 
 ## Enable the admin panel
 
-Passing `--admin-port PORT` to `openapi`, `mcp`, or `gateway` starts the admin
-server and enables tool-call logging.
+Pass `--admin` and an operator token to `gateway`:
+
+```bash
+docker run --rm -p 8000:8000 \
+  -v "$PWD/data:/data" \
+  -v "$PWD/admin-token:/config/admin-token:ro" \
+  oaklight/filewright-server:0.14.0.dev1-local \
+  filewright-server gateway --host=0.0.0.0 --port=8000 \
+    --admin --admin-token-file=/config/admin-token
+```
 
 Rules that apply to every mode:
 
-- The admin server binds to the same address as `--host`. Inside a container
-  you must pass `--host=0.0.0.0` (not the `127.0.0.1` default); otherwise the
-  admin port is unreachable through Docker port mapping.
-- The panel UI is served at `http://localhost:<published-port>/`; its REST
-  API is under `/api/...`.
-- The `filewright-server` CLI has no admin authentication option. A published
-  admin port is an unauthenticated local API that can inspect and change tool
-  state. Keep it on loopback or a trusted network, or put it behind an
-  authenticating reverse proxy.
-- For embedded use, `ToolRegistry.enable_admin(host=..., port=...,
-  remote=True, auth_token=...)` supports token auth. `FilewrightApp` currently
-  forwards only `host` and `port`, not `auth_token`.
+- `gateway --admin` requires `--admin-token` or `--admin-token-file`; the
+  server refuses to start the admin frontend without a token.
+- The admin panel is served at `http://localhost:<published-port>/admin`.
+- Put the token file outside the served workspace (for example
+  `/config/admin-token`) and mount it read-only.
+- The admin panel can inspect and change tool state. Keep it on a trusted
+  network or behind an authenticating reverse proxy.
+- `--admin-port` and `--reload` from earlier releases no longer exist. Use
+  the `gateway --admin` options and the toolregistry-server subcommands.
 
-## Docker Compose (recommended, admin behind Caddy basic auth)
+## Docker Compose (single gateway service)
 
-`docker/compose.yaml` runs four services:
+`docker/compose.yaml` runs one service on port 8000:
 
 | Service | Role | Published port |
 | --- | --- | --- |
-| `gateway` | Caddy reverse proxy | `8080` |
-| `openapi` | OpenAPI server on `:8000`, admin on `:8001` | none (internal) |
-| `mcp-streamable-http` | MCP over streamable HTTP | none (internal) |
-| `mcp-sse` | MCP over SSE | none (internal) |
-
-Admin ports are only `expose`d on the Compose network and never published to
-the host. Caddy reaches `:8001` for each service and gates `/admin/*` with
-HTTP basic auth.
+| `filewright` | Gateway (OpenAPI + MCP + SSE + opt-in admin) | `8000` |
 
 Start:
 
 ```bash
 cd docker
 cp .env.sample .env          # set API_BEARER_TOKEN
-docker run --rm caddy:2-alpine caddy hash-password --plaintext 'YOUR_PASSWORD'
-# Paste the printed hash into docker/Caddyfile, replacing
-# REPLACE_WITH_BCRYPT_HASH in the admin_auth snippet.
 IMAGE_TAG=0.14.0.dev1-local docker compose up -d
 ```
 
-`IMAGE_TAG` selects the image tag; it defaults to `latest`.
+`IMAGE_TAG` selects the image tag; it defaults to `latest`. Set `PORT` in
+`.env` or the environment to change host port 8000 (default `8000`).
 
-Endpoints after startup:
+Enable the admin panel by adding the flags and token mount to the service:
 
-| URL | What |
-| --- | --- |
-| `http://localhost:8080` | OpenAPI server |
-| `http://localhost:8080/docs` | OpenAPI docs |
-| `http://localhost:8080/mcp` | MCP streamable HTTP |
-| `http://localhost:8080/sse` | MCP SSE |
-| `http://localhost:8080/admin/openapi/` | admin panel for OpenAPI (basic auth) |
-| `http://localhost:8080/admin/mcp-http/` | admin panel for MCP HTTP (basic auth) |
-| `http://localhost:8080/admin/mcp-sse/` | admin panel for MCP SSE (basic auth) |
+```yaml
+    command:
+      [
+        "filewright-server",
+        "gateway",
+        "--host=0.0.0.0",
+        "--port=8000",
+        "--admin",
+        "--admin-token-file=/config/admin-token",
+      ]
+    volumes:
+      - ./admin-token:/config/admin-token:ro
+```
 
 Notes:
 
-- The hash in `Caddyfile` is a placeholder. Until you replace it, every
-  `/admin*` request returns 401.
 - `.env` is required by `env_file` in `compose.yaml`; the stack does not start
   without it.
-- Set `GATEWAY_PORT` in `.env` or the environment to change host port 8080.
+- The old Caddy reverse-proxy stack and its `Caddyfile` are removed. The
+  gateway serves every path on one port.
 
-`compose.dev.yaml` builds the image from local source and publishes `8000`
-and `8001` directly with no proxy:
+`compose.dev.yaml` builds the image from local source and publishes port
+`8000` directly:
 
 ```bash
 cd docker
 cp .env.sample .env
 docker compose -f compose.dev.yaml up -d --build
 ```
-
-In this dev layout the admin panel on `http://localhost:8001/` is
-unauthenticated. Use it only on a trusted machine.
 
 ## Verify MCP
 
@@ -195,8 +213,9 @@ appropriate `--user`.
 
 | Symptom | Cause and fix |
 | --- | --- |
-| `ModuleNotFoundError: No module named 'mcp'` on startup | Image installed `filewright[server]` without MCP dependencies. Use `filewright[server-all]` (see `docker/Dockerfile`). |
+| `unrecognized arguments: --admin-port` or `--reload` | Removed in the toolregistry-server 0.13 migration. Use `gateway --admin --admin-token-file` and the `openapi` / `mcp` / `gateway` subcommands. |
+| `unrecognized arguments: --transport` on the top level | Transport selection moved to the `mcp` subcommand: `filewright-server mcp --transport=...`. |
+| Gateway exits with `the admin frontend requires an operator token` | Pass `--admin-token` or `--admin-token-file` with `--admin`. |
 | `pip` warns `does not provide the extra 'server_all'` | Built metadata names extras with hyphens. Use `filewright[server-all]`. |
-| Admin port refused or 404 after port mapping | Admin bound to `127.0.0.1` because `--host=0.0.0.0` was omitted. |
-| Admin returns 401 behind Compose | The bcrypt hash in `Caddyfile` is still the placeholder. |
 | `compose.yaml` fails on missing `.env` | Run `cp .env.sample .env` first. |
+| `filewright-server` command not found in the base image | The downstream image installs filewright; build with `docker/Dockerfile`, not the bare base image. |

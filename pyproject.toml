@@ -18,9 +18,9 @@ reader = ["pypdf>=4.0.0"]
 reader_image = ["Pillow>=10.0.0"]
 reader_plus = ["pdfplumber>=0.10.0"]
 toolregistry = ["toolregistry>=0.21.0"]
-server = ["toolregistry>=0.21.0", "toolregistry-server>=0.9.0"]
-server_openapi = ["filewright[server]", "toolregistry-server[gateway]>=0.9.0"]
-server_mcp = ["filewright[server]", "toolregistry-server[mcp]>=0.9.0"]
+server = ["toolregistry>=0.24.0,<1.0.0", "toolregistry-server>=0.13.0"]
+server_openapi = ["filewright[server]", "toolregistry-server[gateway]>=0.13.0"]
+server_mcp = ["filewright[server]", "toolregistry-server[mcp]>=0.13.0"]
 server_all = ["filewright[server_openapi]", "filewright[server_mcp]"]
 
 [project.scripts]
@@ -34,7 +34,7 @@ Issues = "https://github.com/Oaklight/filewright/issues"
 where = ["src"]
 
 [tool.setuptools.package-data]
-filewright = ["py.typed"]
+filewright = ["py.typed", "data/*.yaml"]
 
 [tool.setuptools.dynamic]
 version = { attr = "filewright.__version__" }
