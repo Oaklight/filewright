@@ -32,7 +32,7 @@ pip install filewright
 pip install filewright[reader]        # pypdf
 pip install filewright[reader_image]  # Pillow
 pip install filewright[toolregistry]  # ToolRegistry 适配器
-pip install "filewright[server-all]"  # OpenAPI + MCP 服务（支持 admin）
+pip install "filewright[server-all]"  # OpenAPI + MCP 服务（网关 + admin 面板）
 ```
 
 ## 快速开始
@@ -114,7 +114,7 @@ Filewright.manage("move", "out.bin", "renamed.bin")
 - 多文件补丁（`edit(edits=[...])`——增删改移、保留换行符、diff 约 4 KB 上限）
 - 分块二进制传输（`read`/`write` 支持字节偏移，`info` 校验和，`manage` 操作）
 - 受保护根目录与不存在目标加固（`isProtectedPath`/`resolveDeepestExistingAncestor`，识别符号链接父级）
-- 可选 ToolRegistry 集成 `filewright[toolregistry]`，独立服务使用 `filewright[server-all]`（`filewright-server openapi|mcp|gateway`）；加 `--admin-port` 可开启 admin 面板
+- 可选 ToolRegistry 集成 `filewright[toolregistry]`，独立服务使用 `filewright[server-all]`（`filewright-server openapi|mcp|gateway`）；admin 面板由网关提供（`filewright-server gateway --admin --admin-token-file PATH`）
 
 ## Docker
 
@@ -127,44 +127,63 @@ docker build -f docker/Dockerfile --build-arg PACKAGE_VERSION=0.14.0 \
 docker pull oaklight/filewright-server:latest
 ```
 
-以 MCP streamable HTTP 运行并开启 admin 面板：
+镜像建立在 `oaklight/toolregistry-server` 之上，只安装 `filewright`。默认命令在
+端口 8000 上运行统一网关：
 
 ```bash
-docker run --rm -p 8000:8000 -p 8001:8001 -v "$PWD/data:/data" \
-  oaklight/filewright-server:latest \
-  filewright-server mcp --transport=streamable-http \
-    --host=0.0.0.0 --port=8000 --admin-port=8001
+docker run --rm -p 8000:8000 -v "$PWD/data:/data" \
+  oaklight/filewright-server:latest
 ```
 
-- MCP 端点：http://localhost:8000/mcp
-- admin 面板：http://localhost:8001/
-- `--admin-port` 会启动 admin 界面/REST API，并开启工具调用日志。
-- admin 服务绑定到 `--host`。容器内必须传 `--host=0.0.0.0`；默认的 `127.0.0.1` 无法通过端口映射访问。
-- `filewright-server` 没有 admin 鉴权。请把 admin 端口限制在可信网络内，或放在带鉴权的反向代理后面。
+入口：
 
-### Docker Compose（OpenAPI + MCP + SSE，Caddy 网关）
+- OpenAPI 文档：http://localhost:8000/openapi/docs
+- OpenAPI 文档 JSON：http://localhost:8000/openapi/openapi.json
+- MCP streamable HTTP：http://localhost:8000/mcp
+- MCP SSE：http://localhost:8000/sse
+- admin 面板：http://localhost:8000/admin（需手动开启）
+
+也可以只运行单个前端：
+
+```bash
+docker run --rm -p 8000:8000 -v "$PWD/data:/data" \
+  oaklight/filewright-server:latest \
+  filewright-server openapi --host=0.0.0.0 --port=8000
+
+docker run --rm -p 8000:8000 -v "$PWD/data:/data" \
+  oaklight/filewright-server:latest \
+  filewright-server mcp --transport=streamable-http --host=0.0.0.0 --port=8000
+```
+
+通过操作令牌开启 admin 面板（网关在缺少令牌时会拒绝 `--admin`）：
+
+```bash
+docker run --rm -p 8000:8000 -v "$PWD/data:/data" \
+  oaklight/filewright-server:latest \
+  filewright-server gateway --host=0.0.0.0 --port=8000 \
+    --admin --admin-token-file=/config/admin-token
+```
+
+### Docker Compose（单网关服务）
 
 ```bash
 cd docker
 cp .env.sample .env  # 设置 API_BEARER_TOKEN
-docker run --rm caddy:2-alpine caddy hash-password --plaintext 'YOUR_PASSWORD'
-# 用输出的哈希替换 docker/Caddyfile 中的 REPLACE_WITH_BCRYPT_HASH
 IMAGE_TAG=0.14.0 docker compose up -d
 ```
 
-- 网关：http://localhost:8080
-- OpenAPI 文档：http://localhost:8080/docs
-- MCP streamable HTTP：http://localhost:8080/mcp
-- MCP SSE：http://localhost:8080/sse
-- admin 面板（Caddy basic auth 保护）：`/admin/openapi/`、`/admin/mcp-http/`、`/admin/mcp-sse/`
+- 网关：http://localhost:8000
+- OpenAPI 文档：http://localhost:8000/openapi/docs
+- OpenAPI 文档 JSON：http://localhost:8000/openapi/openapi.json
+- MCP streamable HTTP：http://localhost:8000/mcp
+- MCP SSE：http://localhost:8000/sse
+- admin 面板：http://localhost:8000/admin（需开启，令牌保护）
 
-Compose 栈把 admin 端口留在内部网络，经 Caddy 代理，因此 `/admin/*` 需要 basic auth 密码。
-`compose.dev.yaml` 从本地源码构建，并直接发布 `8000`/`8001`，其 admin 面板没有鉴权。
+可通过 `PORT` 修改发布端口（默认 `8000`），通过 `IMAGE_TAG` 固定镜像版本
+（默认 `latest`）。`compose.dev.yaml` 从本地源码构建，端口为 `8000`。
 
 TestPyPI 预发布版本和本地 wheel 的构建参数见
-[`docker/README_zh.md`](docker/README_zh.md)（中文）与
-[`docker/README.md`](docker/README.md)（English）。两份文档还覆盖 admin 绑定规则、
-文件权限和常见问题。
+[`docker/README_zh.md`](docker/README_zh.md)。
 
 ## License
 

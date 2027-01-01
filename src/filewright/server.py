@@ -6,12 +6,13 @@ Core ``filewright`` stays zero-dependency and is never imported by
 
 from __future__ import annotations
 
-import logging
+from pathlib import Path
 
 try:
     from toolregistry import ToolRegistry, ToolTag  # noqa: F401
     from toolregistry_server import ServerIdentity
     from toolregistry_server.app import App
+    from toolregistry_server.cli import CLI
 
     _SERVER_AVAILABLE = True
 except ImportError:  # pragma: no cover - optional dep
@@ -19,14 +20,15 @@ except ImportError:  # pragma: no cover - optional dep
     ToolRegistry = None  # type: ignore[assignment,misc]
     ServerIdentity = None  # type: ignore[assignment,misc]
     App = object  # type: ignore[assignment,misc]
+    CLI = object  # type: ignore[assignment,misc]
     ToolTag = None  # type: ignore[assignment,misc]
 
 from filewright import Filewright, __version__
 
-logger = logging.getLogger(__name__)
-
 SERVER_NAME = "filewright"
 SERVER_DESCRIPTION = "Atomic file operations for LLM agents (standalone)"
+
+_DEFAULT_CONFIG = Path(__file__).with_name("data") / "default.yaml"
 
 
 def _require_server_deps() -> None:
@@ -48,9 +50,7 @@ def build_registry(**kwargs):
 class FilewrightApp(App):  # type: ignore[valid-type,misc]
     """Standalone server app for filewright."""
 
-    def __init__(
-        self, identity=None, *, admin_port: int | None = None, **kwargs
-    ) -> None:
+    def __init__(self, identity=None, **kwargs) -> None:
         _require_server_deps()
         ident = identity or ServerIdentity(
             name=SERVER_NAME,
@@ -58,19 +58,12 @@ class FilewrightApp(App):  # type: ignore[valid-type,misc]
             description=SERVER_DESCRIPTION,
         )
         super().__init__(identity=ident)
-        self.admin_port = admin_port
         self._filewright_kwargs = kwargs
 
     def prepare_registry(self, **kwargs):  # type: ignore[override]
         registry = kwargs.get("registry")
         if registry is None:
             registry = build_registry(**self._filewright_kwargs)
-        admin_port = kwargs.get("admin_port", self.admin_port)
-        if admin_port is not None:
-            registry.enable_logging()
-            host = kwargs.get("host", "127.0.0.1")
-            info = registry.enable_admin(host=host, port=admin_port)
-            logger.info(f"Admin panel enabled at {info.url}")
         return registry
 
 
@@ -79,48 +72,35 @@ def build_app(**kwargs) -> App:
     return FilewrightApp(**kwargs)
 
 
+class FilewrightCLI(CLI):  # type: ignore[valid-type,misc]
+    """``filewright-server`` command line on the toolregistry-server CLI.
+
+    Every serving command (``openapi``, ``mcp``, ``gateway``) defaults
+    ``--config`` to the packaged config file.  :class:`FilewrightApp` builds
+    its registry directly, so the file only supplies OAuth and gateway
+    settings.  Server 0.13 moved the admin panel to the gateway; enable it
+    with ``filewright-server gateway --admin --admin-token-file PATH``.
+    """
+
+    def __init__(self, app: FilewrightApp | None = None) -> None:
+        _require_server_deps()
+        super().__init__(app=app or FilewrightApp())
+
+    def configure_subparsers(self, subparsers) -> None:
+        for name in ("openapi", "mcp", "gateway"):
+            parser = subparsers.get(name)
+            if parser is None:
+                continue
+            parser.set_defaults(config=str(_DEFAULT_CONFIG))
+
+    def dispatch(self, parsed) -> None:
+        super().dispatch(parsed)
+
+
 def main(argv: list[str] | None = None) -> None:
-    """CLI: ``filewright-server openapi|mcp|gateway [options]``."""
+    """CLI entry point for ``filewright-server``."""
     _require_server_deps()
-    import argparse
-    import sys
-
-    parser = argparse.ArgumentParser(
-        prog="filewright-server", description="filewright standalone server"
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    p_openapi = sub.add_parser("openapi", help="Serve OpenAPI (REST)")
-    p_openapi.add_argument("--host", default="127.0.0.1")
-    p_openapi.add_argument("--port", type=int, default=8000)
-    p_openapi.add_argument("--admin-port", type=int, default=None)
-    p_openapi.add_argument("--reload", action="store_true")
-
-    p_mcp = sub.add_parser("mcp", help="Serve MCP")
-    p_mcp.add_argument(
-        "--transport", choices=["stdio", "sse", "streamable-http"], default="stdio"
-    )
-    p_mcp.add_argument("--host", default="127.0.0.1")
-    p_mcp.add_argument("--port", type=int, default=8000)
-    p_mcp.add_argument("--admin-port", type=int, default=None)
-
-    p_gateway = sub.add_parser("gateway", help="Serve unified gateway")
-    p_gateway.add_argument("--host", default="0.0.0.0")
-    p_gateway.add_argument("--port", type=int, default=8000)
-    p_gateway.add_argument("--admin-port", type=int, default=None)
-
-    args = parser.parse_args(argv)
-    app = FilewrightApp(admin_port=args.admin_port)
-
-    if args.command == "openapi":
-        app.serve_openapi(host=args.host, port=args.port, reload=args.reload)
-    elif args.command == "mcp":
-        app.serve_mcp(transport=args.transport, host=args.host, port=args.port)
-    elif args.command == "gateway":
-        app.serve_gateway(host=args.host, port=args.port)
-    else:  # pragma: no cover
-        parser.print_help()
-        sys.exit(2)
+    return FilewrightCLI().main(argv)
 
 
 if __name__ == "__main__":  # pragma: no cover
