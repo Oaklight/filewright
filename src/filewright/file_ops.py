@@ -198,6 +198,8 @@ class ReadResult(TypedDict, total=False):
     is_symlink: bool
     real_path: str
     content: str
+    total_lines: int
+    next_offset: int | None
 
 
 class EditResult(TypedDict, total=False):
@@ -760,13 +762,15 @@ class FileOps:
         digest_only: bool = False,
         offset: int | None = None,
         limit: int | None = None,
+        max_bytes: int | None = None,
     ) -> ReadResult:
         """Read a text file and return its digest for safe edits/writes.
 
         Delegates to ``FileReader.read_text_window`` so legacy and facade
         reads share one streaming implementation.  Without ``offset``/
         ``limit`` the whole file is returned but byte assembly stops at
-        ``MAX_RESULT_BYTES``; the digest always covers the entire file.
+        ``max_bytes`` (or ``MAX_RESULT_BYTES``); the digest always covers
+        the entire file.
 
         Args:
             path: File path to read.
@@ -776,10 +780,12 @@ class FileOps:
                 requested slice; ``digest`` and ``real_path`` still reflect
                 the full file.
             limit: Max lines to return, counted from ``offset`` (or line 1).
+            max_bytes: Optional hard cap on the UTF-8 bytes of ``content``.
 
         Returns:
-            Dict with ``digest``, ``is_symlink``, ``real_path``, and
-            (unless ``digest_only``) ``content``.
+            Dict with ``digest``, ``is_symlink``, ``real_path``,
+            (unless ``digest_only``) ``content``, plus paging metadata
+            ``total_lines`` and ``next_offset`` (``None`` at end of file).
         """
         from filewright.file_reader import FileReader, check_readable_file
 
@@ -806,6 +812,7 @@ class FileOps:
             1 if offset is None else offset,
             limit if limit is not None else 2**63 - 1,
             line_numbers=False,
+            max_bytes=max_bytes,
         )
         content = window["content"]
         if offset is not None or limit is not None:
@@ -818,6 +825,8 @@ class FileOps:
             is_symlink=os.path.islink(path),
             real_path=FileOps._real_path(path),
             content=content,
+            total_lines=window["total_lines"],
+            next_offset=window["next_offset"],
         )
 
     @staticmethod
@@ -1330,7 +1339,13 @@ class FileOps:
     def read_chunk(
         path: str, offset: int, length: int, **kwargs: Any
     ) -> dict[str, Any]:
-        """Read up to *length* raw bytes at *offset*; return base64 + sha256."""
+        """Read up to *length* raw bytes at *offset*; return base64 + sha256.
+
+        Returns paging metadata too: ``file_size``, ``next_offset`` (byte
+        offset of the next chunk, or ``None`` at end of file) and ``has_more``.
+        An offset at or past end of file returns an empty chunk instead of an
+        error so paging can terminate naturally.
+        """
         FileOps._check_chunked_kwargs(
             "read_chunk", {"path": path, "offset": offset, "length": length, **kwargs}
         )
@@ -1340,23 +1355,30 @@ class FileOps:
         length = min(length, max_chunk)
         p = Path(path)
         size = p.stat().st_size
-        if offset > size:
-            raise ValueError(f"offset {offset} beyond file size {size}")
-        length = min(length, size - offset)
-        with open(p, "rb", buffering=0) as f:
-            f.seek(offset)
-            data = f.read(length)
-            while len(data) < length:
-                more = f.read(length - len(data))
-                if not more:
-                    break
-                data += more
+        if offset >= size:
+            length = 0
+            data = b""
+        else:
+            length = min(length, size - offset)
+            with open(p, "rb", buffering=0) as f:
+                f.seek(offset)
+                data = f.read(length)
+                while len(data) < length:
+                    more = f.read(length - len(data))
+                    if not more:
+                        break
+                    data += more
+        end = offset + len(data)
+        has_more = end < size
         return {
             "path": str(p),
             "offset": offset,
             "length": len(data),
             "data_b64": base64.b64encode(data).decode("ascii"),
             "sha256": digest_bytes(data),
+            "file_size": size,
+            "next_offset": end if has_more else None,
+            "has_more": has_more,
         }
 
     @staticmethod

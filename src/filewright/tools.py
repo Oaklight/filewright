@@ -38,13 +38,15 @@ class Filewright:
         digest_only: bool = False,
         line_numbers: bool = False,
         max_size: int | None = None,
+        max_bytes: int | None = None,
     ) -> Any:
         """Read files; automatically detect text, PDF, notebook, image or binary format.
 
         Text returns a bounded page, whole-file digest (required by edit/write),
         total_lines and next_offset. Truncated long lines can be read in bytes
-        mode. Use format=text for raw notebook JSON. Images return
-        native multimodal content; bytes returns base64 and chunk SHA-256.
+        mode; bytes returns base64, chunk SHA-256 and byte paging metadata
+        (file_size, next_offset, has_more). Use format=text for raw notebook
+        JSON. Images return native multimodal content.
 
         Args:
             path: File path.
@@ -54,6 +56,10 @@ class Filewright:
             digest_only: Return whole-file SHA-256 and real path without content.
             line_numbers: Prefix text lines with their numbers (viewing only).
             max_size: Optional image base64 size budget in bytes.
+            max_bytes: Optional hard UTF-8 byte cap for text or bytes reads.
+                In bytes mode it caps the chunk length; in text mode paging
+                stops before a line that would cross the cap and reports
+                ``next_offset``.  Not valid for PDF/notebook/image reads.
         """
         return _FileReader.read_dispatch(
             path,
@@ -63,6 +69,7 @@ class Filewright:
             digest_only=digest_only,
             line_numbers=line_numbers,
             max_size=max_size,
+            max_bytes=max_bytes,
         )
 
     @staticmethod

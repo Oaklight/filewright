@@ -30,6 +30,30 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
+def _cut_text_bytes(text: str, cap: int) -> str:
+    """Truncate *text* to at most *cap* UTF-8 bytes on a character boundary."""
+    raw = text.encode("utf-8")
+    if len(raw) <= cap:
+        return text
+    cut = raw[: max(cap, 0)]
+    while cut:
+        try:
+            return cut.decode("utf-8")
+        except UnicodeDecodeError:
+            cut = cut[:-1]
+    return ""
+
+
+def _validate_max_bytes(max_bytes: int | None) -> int | None:
+    """Validate the optional hard UTF-8 byte cap."""
+    if max_bytes is None:
+        return None
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+        raise ValueError(f"max_bytes must be a positive integer, got {max_bytes!r}")
+    return max_bytes
+
+
 # Safety caps
 _MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB for whole-file legacy reads
 _MAX_NOTEBOOK_BYTES = 10 * 1024 * 1024
@@ -149,24 +173,32 @@ class FileReader:
         limit: int | None = None,
         *,
         line_numbers: bool = False,
+        max_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Return a byte-bounded text window plus the whole-file digest.
 
         Streams the file once (hashing every byte, BOM included), counts all
         lines, and retains only lines in ``[offset, offset+limit)`` subject
-        to the ``MAX_RESULT_BYTES`` assembly cap and per-line truncation.
-        ``content`` preserves original line endings; ``next_offset`` is
-        ``None`` at end of file.
+        to the byte cap and per-line truncation.  ``content`` preserves
+        original line endings; ``next_offset`` is ``None`` at end of file.
+
+        ``max_bytes`` is a hard cap on the UTF-8 bytes of ``content`` (the
+        historical ``MAX_RESULT_BYTES`` cap applies when omitted).  When a
+        line does not fit, paging stops before it and ``next_offset`` points
+        at that line; if the first line alone exceeds the cap, a byte-capped
+        head of it is returned so paging still advances.
         """
         if offset < 1:
             raise ValueError("offset must be >= 1")
         if limit is not None and limit < 1:
             raise ValueError("limit must be >= 1")
+        max_bytes = _validate_max_bytes(max_bytes)
         effective_limit = limit if limit is not None else _MAX_LINES_DEFAULT
+        cap = max_bytes if max_bytes is not None else _io.MAX_RESULT_BYTES
 
         check_readable_file(path)
         retained: list[str] = []
-        retained_bytes = 0
+        used = 0
         truncated = False
         total = 0
         digest = ""
@@ -176,24 +208,24 @@ class FileReader:
                 total += 1
                 if truncated or not (offset <= total < window_end):
                     continue
-                # Retain the raw line; line-number rendering happens once,
-                # in _renumber, so prefixes are never applied twice.
-                piece = line
-                rendered = f"{total} | {strip_eol(piece)}" if line_numbers else piece
-                piece_bytes = len(rendered.encode("utf-8")) + (1 if line_numbers else 0)
-                if retained_bytes + piece_bytes > _io.MAX_RESULT_BYTES:
+                piece = f"{total} | {strip_eol(line)}" if line_numbers else line
+                piece_bytes = len(piece.encode("utf-8"))
+                separator = 1 if line_numbers and retained else 0
+                if used + separator + piece_bytes > cap:
                     truncated = True
-                    # Keep hashing/counting; the next page starts at this line.
+                    if not retained:
+                        head = _cut_text_bytes(piece, cap)
+                        if head:
+                            retained.append(head)
+                            used = len(head.encode("utf-8"))
                     continue
                 retained.append(piece)
-                retained_bytes += piece_bytes
+                used += separator + piece_bytes
             digest = stream.digest
 
-        content = "".join(retained)
-        if truncated and not line_numbers:
+        content = "\n".join(retained) if line_numbers else "".join(retained)
+        if truncated and max_bytes is None:
             content += f"\n…[result truncated at {_io.MAX_RESULT_BYTES} bytes]"
-        if line_numbers:
-            content = _renumber(retained, offset, truncated)
         last_returned = offset + len(retained) - 1 if retained else offset - 1
         return {
             "digest": digest,
@@ -205,6 +237,10 @@ class FileReader:
             if retained
             else (offset if offset <= total else None),
             "content": content,
+            "content_bytes": len(content.encode("utf-8")),
+            "truncated": truncated,
+            "byte_limit": cap,
+            "max_bytes": max_bytes,
         }
 
     @staticmethod
@@ -219,6 +255,7 @@ class FileReader:
         path: str,
         offset: int = 1,
         limit: int | None = None,
+        max_bytes: int | None = None,
     ) -> str:
         """Read a text file with line numbers; use for viewing and paging.
 
@@ -232,6 +269,7 @@ class FileReader:
             path: Path to file.
             offset: Starting line number (1-indexed). Defaults to 1.
             limit: Maximum number of lines to read (>= 1). Defaults to 2000.
+            max_bytes: Optional hard cap on UTF-8 bytes of line content.
 
         Returns:
             File content with line numbers in ``"N | content"`` format.
@@ -262,6 +300,7 @@ class FileReader:
             raise ValueError("offset must be >= 1")
         if limit is not None and limit < 1:
             raise ValueError("limit must be >= 1")
+        max_bytes = _validate_max_bytes(max_bytes)
         effective_limit = limit if limit is not None else _MAX_LINES_DEFAULT
 
         file_size = p.stat().st_size
@@ -272,35 +311,59 @@ class FileReader:
                 f"Pass offset and limit to read a segment, e.g. offset=1, limit=500.]"
             )
 
-        window = FileReader._read_window_numbered(path, offset, effective_limit)
+        window = FileReader._read_window_numbered(
+            path, offset, effective_limit, max_bytes
+        )
         total_lines = window["total_lines"]
         selected = window["lines"]
-        end = offset - 1 + len(selected)
-        width = len(str(max(end, 1)))
-        numbered = [
-            f"{i + offset:>{width}} | {line}" for i, line in enumerate(selected)
-        ]
-        range_str = f"{offset}-{end}" if selected else "none"
-        header = f"[{path}] lines {range_str} of {total_lines}"
-        if end < total_lines:
-            header += f" (use offset={end + 1} to read more)"
-        return header + "\n" + "\n".join(numbered)
+
+        def _render(lines: list[str]) -> str:
+            end = offset - 1 + len(lines)
+            width = len(str(max(end, 1)))
+            numbered = [
+                f"{i + offset:>{width}} | {line}" for i, line in enumerate(lines)
+            ]
+            range_str = f"{offset}-{end}" if lines else "none"
+            header = f"[{path}] lines {range_str} of {total_lines}"
+            if end < total_lines:
+                header += f" (use offset={end + 1} to read more)"
+            return header + "\n" + "\n".join(numbered)
+
+        result = _render(selected)
+        if max_bytes is not None:
+            while len(result.encode("utf-8")) > max_bytes:
+                if not selected:
+                    result = _cut_text_bytes(result, max_bytes)
+                    break
+                selected = selected[:-1]
+                result = _render(selected)
+        return result
 
     @staticmethod
-    def _read_window_numbered(path: str, offset: int, limit: int) -> dict[str, Any]:
+    def _read_window_numbered(
+        path: str,
+        offset: int,
+        limit: int,
+        max_bytes: int | None = None,
+    ) -> dict[str, Any]:
         selected: list[str] = []
         retained_bytes = 0
         total = 0
+        truncated = False
+        cap = max_bytes if max_bytes is not None else _io.MAX_RESULT_BYTES
         with TextStream(path) as stream:
             for line in iter_lines(stream.chunks(16384)):
                 total += 1
-                if not (offset <= total < offset + limit):
+                if truncated or not (offset <= total < offset + limit):
                     continue
                 clean = strip_eol(line)
                 piece_bytes = len(clean.encode("utf-8"))
-                if retained_bytes + piece_bytes > _io.MAX_RESULT_BYTES:
-                    # Preserve the complete file line count for the header.
-                    retained_bytes = _io.MAX_RESULT_BYTES + 1
+                if retained_bytes + piece_bytes > cap:
+                    truncated = True
+                    if not selected:
+                        head = _cut_text_bytes(clean, cap)
+                        if head:
+                            selected.append(head)
                     continue
                 selected.append(clean)
                 retained_bytes += piece_bytes
@@ -499,6 +562,7 @@ class FileReader:
         digest_only: bool = False,
         line_numbers: bool = False,
         max_size: int | None = None,
+        max_bytes: int | None = None,
     ) -> Any:
         """Format dispatch shared by the facade (no tool metadata here)."""
         check_readable_file(path)
@@ -524,15 +588,21 @@ class FileReader:
                 format = "text"
         if limit is not None and limit < 1:
             raise ValueError("limit must be >= 1")
+        max_bytes = _validate_max_bytes(max_bytes)
         if max_size is not None and (format != "image" or max_size < 1):
             raise ValueError("max_size must be positive and is only for images")
         if line_numbers and format != "text":
             raise ValueError("line_numbers is only for text")
+        if max_bytes is not None and format not in {"text", "bytes"}:
+            raise ValueError("max_bytes is only for text and bytes reads")
         if format == "bytes":
             from filewright.file_ops import FileOps
 
+            chunk_length = limit or 8192
+            if max_bytes is not None:
+                chunk_length = min(chunk_length, max_bytes)
             return FileOps.read_chunk(
-                path, offset if offset is not None else 0, limit or 8192
+                path, offset if offset is not None else 0, chunk_length
             )
         if format in {"image", "notebook"}:
             if offset is not None or limit is not None:
@@ -553,7 +623,11 @@ class FileReader:
             )
         try:
             return FileReader.read_text_window(
-                path, start, limit or 2000, line_numbers=line_numbers
+                path,
+                start,
+                limit or 2000,
+                line_numbers=line_numbers,
+                max_bytes=max_bytes,
             )
         except UnicodeDecodeError as exc:
             raise ValueError(

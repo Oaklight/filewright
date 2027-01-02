@@ -237,7 +237,16 @@ def test_six_tool_schemas_unchanged():
         for name, fn in by_name.items()
     }
     assert params["filewright-read"] == sorted(
-        ["path", "offset", "limit", "format", "digest_only", "line_numbers", "max_size"]
+        [
+            "path",
+            "offset",
+            "limit",
+            "format",
+            "digest_only",
+            "line_numbers",
+            "max_size",
+            "max_bytes",
+        ]
     )
     assert params["filewright-write"] == sorted(
         ["path", "content", "digest", "mode", "offset", "sha256"]
