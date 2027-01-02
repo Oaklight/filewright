@@ -234,3 +234,19 @@ class TestLegacyFileReaderPaging:
         path = _write_lines(tmp_path, 2)
         result = FileReader.read(str(path), offset=10)
         assert "lines none of 2" in result
+
+    def test_legacy_reader_tiny_max_bytes_advances_offset(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        Path("f.txt").write_text("abcdef\n" * 3)
+        first = FileReader.read("f.txt", max_bytes=54)
+        assert len(first.encode("utf-8")) <= 54
+        assert "use offset=2 to read more" in first
+        assert "use offset=1 to read more" not in first
+
+    def test_legacy_reader_max_bytes_keeps_header_cap_respected(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        Path("f.txt").write_text("abcdef\n" * 3)
+        first = FileReader.read("f.txt", max_bytes=20)
+        assert len(first.encode("utf-8")) <= 20

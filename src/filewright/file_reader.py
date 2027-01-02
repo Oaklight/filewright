@@ -332,7 +332,10 @@ class FileReader:
         result = _render(selected)
         if max_bytes is not None:
             while len(result.encode("utf-8")) > max_bytes:
-                if not selected:
+                if len(selected) <= 1:
+                    # Keep the header's continuation hint pointing past this
+                    # line instead of dropping every line and suggesting the
+                    # same offset again; cut the rendered head to the cap.
                     result = _cut_text_bytes(result, max_bytes)
                     break
                 selected = selected[:-1]
