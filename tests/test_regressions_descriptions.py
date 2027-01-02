@@ -85,3 +85,85 @@ def test_move_onto_itself_with_overwrite_keeps_file(tmp_path):
     with pytest.raises(ValueError):
         FileOps.move(str(f), str(f), overwrite=True)
     assert f.read_text() == "keep"
+
+
+@pytest.mark.parametrize(
+    ("method", "expected"),
+    [
+        (
+            "stat",
+            {
+                "read_only_hint": True,
+                "destructive_hint": False,
+                "idempotent_hint": True,
+                "open_world_hint": False,
+            },
+        ),
+        (
+            "read_chunk",
+            {
+                "read_only_hint": True,
+                "destructive_hint": False,
+                "idempotent_hint": True,
+                "open_world_hint": False,
+            },
+        ),
+        (
+            "write_chunk",
+            {
+                "read_only_hint": False,
+                "destructive_hint": True,
+                "idempotent_hint": False,
+                "open_world_hint": False,
+            },
+        ),
+        (
+            "copy",
+            {
+                "read_only_hint": False,
+                "destructive_hint": True,
+                "idempotent_hint": False,
+                "open_world_hint": False,
+            },
+        ),
+        (
+            "move",
+            {
+                "read_only_hint": False,
+                "destructive_hint": True,
+                "idempotent_hint": False,
+                "open_world_hint": False,
+            },
+        ),
+        (
+            "delete",
+            {
+                "read_only_hint": False,
+                "destructive_hint": True,
+                "idempotent_hint": False,
+                "open_world_hint": False,
+            },
+        ),
+        (
+            "write",
+            {
+                "read_only_hint": False,
+                "destructive_hint": True,
+                "idempotent_hint": False,
+                "open_world_hint": False,
+            },
+        ),
+    ],
+)
+def test_fileops_legacy_declared_execution_hints(method, expected):
+    from toolregistry.tools.metadata import ToolMetadata
+
+    decl = getattr(FileOps, method).__tool_metadata__
+    assert ToolMetadata(**decl).declared_execution_hints == expected
+
+
+def test_fileops_write_append_is_not_idempotent():
+    from toolregistry.tools.metadata import ToolMetadata
+
+    hints = ToolMetadata(**FileOps.write.__tool_metadata__).declared_execution_hints
+    assert hints["idempotent_hint"] is False
