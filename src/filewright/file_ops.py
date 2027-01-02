@@ -875,7 +875,7 @@ class FileOps:
         tags={ToolTag.DESTRUCTIVE, ToolTag.FILE_SYSTEM},
         read_only_hint=False,
         destructive_hint=True,
-        idempotent_hint=True,
+        idempotent_hint=False,
         open_world_hint=False,
         title="Write File",
         extra={
@@ -1296,7 +1296,14 @@ class FileOps:
     """Chunked binary transfer ops with offset/length, sha256, and allowlist checks."""
 
     @staticmethod
-    @tool_metadata(tags={ToolTag.FILE_SYSTEM, ToolTag.READ_ONLY}, defer=True)  # type: ignore[misc]
+    @tool_metadata(
+        tags={ToolTag.FILE_SYSTEM, ToolTag.READ_ONLY},
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+        defer=True,
+    )  # type: ignore[misc]
     def stat(path: str, **kwargs: Any) -> dict[str, Any]:
         """Return size, mtime, sha256 and is_file/is_dir for *path*."""
         FileOps._check_chunked_kwargs("stat", {"path": path, **kwargs})
@@ -1312,7 +1319,14 @@ class FileOps:
         }
 
     @staticmethod
-    @tool_metadata(tags={ToolTag.FILE_SYSTEM, ToolTag.READ_ONLY}, defer=True)  # type: ignore[misc]
+    @tool_metadata(
+        tags={ToolTag.FILE_SYSTEM, ToolTag.READ_ONLY},
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+        defer=True,
+    )  # type: ignore[misc]
     def read_chunk(
         path: str, offset: int, length: int, **kwargs: Any
     ) -> dict[str, Any]:
@@ -1346,7 +1360,14 @@ class FileOps:
         }
 
     @staticmethod
-    @tool_metadata(tags={ToolTag.FILE_SYSTEM, ToolTag.DESTRUCTIVE}, defer=True)  # type: ignore[misc]
+    @tool_metadata(
+        tags={ToolTag.FILE_SYSTEM, ToolTag.DESTRUCTIVE},
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
+        defer=True,
+    )  # type: ignore[misc]
     def write_chunk(
         path: str, offset: int, data_b64: str, sha256: str | None = None, **kwargs: Any
     ) -> dict[str, Any]:
@@ -1402,7 +1423,14 @@ class FileOps:
         }
 
     @staticmethod
-    @tool_metadata(tags={ToolTag.FILE_SYSTEM, ToolTag.DESTRUCTIVE}, defer=True)  # type: ignore[misc]
+    @tool_metadata(
+        tags={ToolTag.FILE_SYSTEM, ToolTag.DESTRUCTIVE},
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
+        defer=True,
+    )  # type: ignore[misc]
     def copy(
         src: str, dst: str, overwrite: bool = False, **kwargs: Any
     ) -> dict[str, Any]:
@@ -1444,7 +1472,14 @@ class FileOps:
         }
 
     @staticmethod
-    @tool_metadata(tags={ToolTag.FILE_SYSTEM, ToolTag.DESTRUCTIVE}, defer=True)  # type: ignore[misc]
+    @tool_metadata(
+        tags={ToolTag.FILE_SYSTEM, ToolTag.DESTRUCTIVE},
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
+        defer=True,
+    )  # type: ignore[misc]
     def move(
         src: str, dst: str, overwrite: bool = False, **kwargs: Any
     ) -> dict[str, Any]:
@@ -1487,7 +1522,14 @@ class FileOps:
         return {"src": str(s), "dst": str(d)}
 
     @staticmethod
-    @tool_metadata(tags={ToolTag.FILE_SYSTEM, ToolTag.DESTRUCTIVE}, defer=True)  # type: ignore[misc]
+    @tool_metadata(
+        tags={ToolTag.FILE_SYSTEM, ToolTag.DESTRUCTIVE},
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
+        defer=True,
+    )  # type: ignore[misc]
     def delete(path: str, recursive: bool = False, **kwargs: Any) -> dict[str, Any]:
         """Permanently delete *path* (file or directory); no trash, not undoable."""
         enforcePolicy(path, operation="delete")

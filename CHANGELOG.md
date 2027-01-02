@@ -43,6 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Legacy `FileOps` tools now declare explicit execution hints: `stat` and `read_chunk` are read-only, non-destructive, idempotent, and local; `write_chunk`, `copy`, `move`, and `delete` are non-read-only, destructive, non-idempotent, and local. Legacy `write` now declares `idempotent_hint=False` because append mode is not idempotent, matching the `Filewright.write` facade.
 - Docker image installs `filewright[server-all]` so both the OpenAPI and MCP transports start (previously `filewright[server]` omitted the `mcp` SDK).
 - Documented the toolregistry-server 0.13 subcommands, gateway endpoints, and token-protected admin panel in both READMEs and in the bilingual `docker/README*.md` files.
 
