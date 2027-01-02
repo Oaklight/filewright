@@ -38,6 +38,7 @@ class Filewright:
         digest_only: bool = False,
         line_numbers: bool = False,
         max_size: int | None = None,
+        _ctx=None,
     ) -> Any:
         """Read files; automatically detect text, PDF, notebook, image or binary format.
 
@@ -63,6 +64,7 @@ class Filewright:
             digest_only=digest_only,
             line_numbers=line_numbers,
             max_size=max_size,
+            _ctx=_ctx,
         )
 
     @staticmethod
@@ -171,6 +173,7 @@ class Filewright:
         max_depth: int = 3,
         show_hidden: bool = False,
         respect_gitignore: bool | None = None,
+        _ctx=None,
     ) -> Any:
         """Find files by glob, matching lines by regex, or display a directory tree.
 
@@ -198,7 +201,7 @@ class Filewright:
         if mode == "glob":
             return _FileSearch.glob(pattern, path, recursive, respect_gitignore)
         return _FileSearch.grep(
-            pattern, path, recursive, file_pattern, max_results, respect_gitignore
+            pattern, path, recursive, file_pattern, max_results, respect_gitignore, _ctx
         )
 
     @staticmethod
