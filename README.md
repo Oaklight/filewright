@@ -32,8 +32,16 @@ pip install filewright
 pip install filewright[reader]        # pypdf
 pip install filewright[reader_image]  # Pillow
 pip install filewright[toolregistry] # ToolRegistry adapter
+pip install filewright[server]       # + OpenAPI/MCP exposure via toolregistry-server
+pip install filewright[server-openapi] # + OpenAPI/gateway transport (feature extra)
+pip install filewright[server-mcp]   # + MCP transports (feature extra)
 pip install "filewright[server-all]" # OpenAPI + MCP server (gateway + admin panel)
 ```
+
+`server-openapi` and `server-mcp` are feature-marker extras: the OpenAPI and
+MCP servers run on `toolregistry-server`'s vendored native implementations,
+so they install no third-party packages beyond `toolregistry-server`. They are
+kept so each transport stays visible in the dependency list.
 
 ## Quick start
 
