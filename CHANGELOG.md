@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Producer-side paging with hard byte caps**: `Filewright.read`, `FileReader.read`, `FileReader.read_dispatch` and `FileOps.read` accept `max_bytes` to cap the UTF-8 bytes of returned text content; text windows already report `total_lines` / `next_offset`, and now also `offset`, `truncated`, `content_bytes`, `byte_limit` and `max_bytes`. `max_bytes` stops before a line that would cross the cap (a single over-long line is cut so paging advances) and is rejected for PDF/notebook/image reads. `FileOps.read` now returns `total_lines` and `next_offset`. Bytes reads (`format="bytes"` / `FileOps.read_chunk`) report `file_size`, `next_offset` and `has_more`; `max_bytes` caps the chunk length, and an offset past end returns an empty chunk instead of raising.
 - Compact `Filewright` class for agent integration: six eager tools cover the existing 18 file operations. Text reading returns paginated content and its whole-file digest from one byte stream; PDF, notebook and image handling is automatic by extension.
 - Docker Compose stack with a single gateway service serving OpenAPI, MCP streamable HTTP, MCP SSE, and the opt-in admin panel on one port; `docker/.env.sample`, `docker/compose.dev.yaml`.
 - Packaged default config `filewright/data/default.yaml` so `filewright-server` serving commands work without `--config`.

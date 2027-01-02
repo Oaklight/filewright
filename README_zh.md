@@ -87,6 +87,26 @@ Filewright.write("out.bin", content="...", mode="bytes", offset=0, sha256="...")
 Filewright.manage("move", "out.bin", "renamed.bin")
 ```
 
+
+### 分页与字节上限
+
+文本读取返回 `total_lines` 与 `next_offset`；传入 `max_bytes` 时，返回的
+`content` 被硬性限制在指定 UTF-8 字节数内，分页在会超限的行之前停止，
+`next_offset` 指向第一条未返回的行（单行过长时会截断该行以保证分页前进）。
+字节读取（`format="bytes"`）按 0 起的字节偏移分块，并返回 `file_size`、
+`next_offset` 与 `has_more`；`max_bytes` 限制单块长度。
+
+```python
+page = Filewright.read("app.py", offset=1, limit=100, max_bytes=8192)
+while page.get("next_offset") is not None:
+    page = Filewright.read(
+        "app.py", offset=page["next_offset"], limit=100, max_bytes=8192
+    )
+
+chunk = Filewright.read("big.bin", format="bytes", offset=0, limit=4096)
+print(chunk["next_offset"], chunk["has_more"], chunk["file_size"])
+```
+
 ## Agent 工具面
 
 只注册 `Filewright` 类即可；独立服务会自动完成注册。
@@ -111,6 +131,7 @@ Filewright.manage("move", "out.bin", "renamed.bin")
 - 编码/BOM/换行符保留（utf-8/utf-16 检测、CRLF 处理、空文件回退 utf-8）
 - 符号链接与块设备加固（`BLOCKED_DEVICE_PATHS`、父级符号链接逐级检查）
 - 区间读取（`offset`/`limit`）与二进制扩展名白名单
+- 文本读取支持字节硬上限 `max_bytes`，`format="bytes"` 分块返回 `file_size`、`next_offset`、`has_more` 元数据
 - 多文件补丁（`edit(edits=[...])`——增删改移、保留换行符、diff 约 4 KB 上限）
 - 分块二进制传输（`read`/`write` 支持字节偏移，`info` 校验和，`manage` 操作）
 - 受保护根目录与不存在目标加固（`isProtectedPath`/`resolveDeepestExistingAncestor`，识别符号链接父级）

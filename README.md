@@ -95,6 +95,27 @@ Filewright.write("out.bin", content="...", mode="bytes", offset=0, sha256="...")
 Filewright.manage("move", "out.bin", "renamed.bin")
 ```
 
+
+### Paging and byte caps
+
+Text reads return `total_lines` and `next_offset`; with `max_bytes` the
+returned `content` is hard-capped to that many UTF-8 bytes, paging stops
+before a line that would cross the cap, and `next_offset` points at the
+first unreturned line (a single over-long line is cut so paging advances).
+Bytes reads (`format="bytes"`) are 0-based byte chunks and report
+`file_size`, `next_offset` and `has_more`; `max_bytes` caps the chunk length.
+
+```python
+page = Filewright.read("app.py", offset=1, limit=100, max_bytes=8192)
+while page.get("next_offset") is not None:
+    page = Filewright.read(
+        "app.py", offset=page["next_offset"], limit=100, max_bytes=8192
+    )
+
+chunk = Filewright.read("big.bin", format="bytes", offset=0, limit=4096)
+print(chunk["next_offset"], chunk["has_more"], chunk["file_size"])
+```
+
 ## Agent tool surface
 
 Register the `Filewright` class alone; the standalone server does this automatically.
@@ -120,6 +141,7 @@ are replaced by `filewright-read`, `filewright-write`, `filewright-edit`,
 - Encoding/BOM/line-ending preservation (utf-8/utf-16 detection, CRLF handling, empty-file utf-8 fallback)
 - Symlink & blocked-device hardening (`BLOCKED_DEVICE_PATHS`, parent-symlink walk)
 - In-range reads (`offset`/`limit`) + binary-extension allowlist
+- Hard byte caps (`max_bytes`) on text reads and byte-chunk paging metadata (`file_size`, `next_offset`, `has_more`) on `format="bytes"` reads
 - Multi-file patches (`edit(edits=[...])` — add/update/delete/move, EOL-preserving, diff capped ~4 KB)
 - Chunked binary transfer (`read`/`write` with byte offsets, `info` checksums, `manage` operations)
 - Protected-root & nonexistent-target hardening (`isProtectedPath`/`resolveDeepestExistingAncestor`, symlinked-parent aware)
